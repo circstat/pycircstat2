@@ -1,6 +1,10 @@
 import numpy as np
+import pytest
+from scipy.special import ive
 
 from pycircstat2.utils import (
+    _IVE_XMAX,
+    _ive,
     angmod,
     angular_distance,
     data2rad,
@@ -128,3 +132,30 @@ def test_rotate_data():
     np.testing.assert_allclose(
         rotate_data(alpha_no_rotation, 0, unit="degree"), alpha_no_rotation
     )
+
+
+def test_ive_continues_past_scipys_range():
+    """`_ive` is scipy's ``ive`` up to the switch and Hankel's expansion past
+    it: continuous at the switch, equal to scipy where AMOS still works,
+    consistent with I_{v−1} − I_{v+1} = (2v/x)·I_v, and finite where AMOS
+    returns NaN (x > 2³⁰ − ½)."""
+    x = np.array([0.0, 0.5, 30.0, 700.0, 5e4, _IVE_XMAX])
+    for v in (0, 1, 2, 60):
+        np.testing.assert_array_equal(_ive(v, x), ive(v, x))
+        assert _ive(v, _IVE_XMAX * (1 + 1e-13)) == pytest.approx(
+            ive(v, _IVE_XMAX), rel=1e-12)
+        for xv in (2e5, 1e6, 1e8):
+            assert _ive(v, xv) == pytest.approx(ive(v, xv), rel=1e-15)
+    # the difference cancels to ~eps·x/2, hence the loose tolerance
+    for xv in (2e5, 1e6):
+        assert _ive(0, xv) - _ive(2, xv) == pytest.approx(
+            2.0 / xv * _ive(1, xv), rel=1e-9)
+    for xv in (1e12, 1e300):
+        assert np.isnan(ive(0, xv))
+        for v in (0, 1):
+            assert _ive(v, xv) == pytest.approx(
+                1.0 / np.sqrt(2.0 * np.pi * xv), rel=1e-11)
+    assert _ive(0, np.inf) == 0.0
+    out = _ive([0, 1], np.array([[3.0], [2e5]]))
+    assert out.shape == (2, 2)
+    assert out[1, 0] == pytest.approx(ive(0, 2e5), rel=1e-15)
