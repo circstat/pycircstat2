@@ -13,7 +13,6 @@ from scipy.special import (
     i1e,
     ndtr,
     ndtri,
-    ive,
     betainc,
     betaincinv,
     gammaln,
@@ -42,7 +41,7 @@ from scipy.stats import rv_continuous
 from scipy.stats._distn_infrastructure import rv_continuous_frozen
 
 from .descriptive import circ_kappa, circ_mean_and_r
-from .utils import A1, A1inv, A1prime, A1prime2, A1prime3, angmod
+from .utils import A1, A1inv, A1prime, A1prime2, A1prime3, _ive, angmod
 
 __all__ = [
     "TanHalfLink",
@@ -171,10 +170,23 @@ class _RegressionReady:
     - ``d2logpdf(x, **params) -> {(name_i, name_j): ∂²logpdf/∂i∂j}``     (l2)
 
     only the unique unordered pairs are stored in ``d2logpdf``.
+
+    The peak log-density, ``max_θ logpdf(θ)``, is the saturated reference of
+    the deviance residual. A distribution states how to reach it:
+
+    - ``mode_at_location = True`` when the density peaks at its location for
+      every admissible shape (the symmetric unimodal laws), so the peak is the
+      log-density at the location;
+    - otherwise ``_peak_logpdf(**params) -> ndarray``, the per-element peak
+      height, location-invariant (the location argument is accepted and
+      ignored) and vectorised over per-observation shapes;
+    - with neither, the regression engine grids the log-density one distinct
+      shape at a time.
     """
 
     param_roles: dict = {}
     default_links: dict = {}
+    mode_at_location: bool = False
     # Optional size-aware MAP degeneracy guard (read by CircularLL, applied only
     # in a reweighted circ_mix M-step): a tuple of `_degen_*` kernels naming the
     # degeneracy-prone natural parameter(s). Empty -> no guard (a standalone fit is
@@ -196,6 +208,57 @@ class _RegressionReady:
         return cls.default_links[cls.param_roles[name]]
 
 
+# --- the peak log-density on a grid (``_peak_logpdf`` and its fallback) -------
+# A skewed density's mode leaves its location, so its peak height is searched
+# on an even [0, 2π) grid and refined to the parabola vertex through the grid
+# maximum and its two circular neighbours. circlss's skewed families
+# (`.ssjp_lsat`, `.ajp_lsat`, `.kj_lsat`, sharing `.circ_peak_refine`) use the
+# same 1024-point grid and the same refinement.
+_PEAK_NGRID = 1024
+_PEAK_GRID = np.linspace(0.0, 2.0 * np.pi, _PEAK_NGRID, endpoint=False)
+# rows of a (rows × grid) block per vectorised kernel evaluation: ~2.6e5
+# elements, so a block's temporaries stay a few tens of MB.
+_PEAK_BLOCK_ROWS = 256
+
+
+def _circ_peak_refine(v):
+    """Row-wise peak of periodic samples ``v`` (rows × grid, an even [0, 2π)
+    grid): each row's grid maximum moved to the vertex of the parabola through
+    it and its two circular neighbours. For equally spaced samples
+    ``(−1, y0), (0, y1), (1, y2)`` the vertex value is
+    ``y1 − (y2 − y0)² / (8 (y0 − 2 y1 + y2))``, exact for a parabola; the 8 is
+    not a fudge (``4`` doubles the step and overshoots the vertex). A row
+    whose curvature there is flat or convex keeps its grid maximum."""
+    v = np.atleast_2d(np.asarray(v, dtype=float))
+    ng = v.shape[1]
+    rows = np.arange(v.shape[0])
+    j = np.argmax(v, axis=1)
+    y1 = v[rows, j]
+    y0 = v[rows, (j - 1) % ng]
+    y2 = v[rows, (j + 1) % ng]
+    den = y0 - 2.0 * y1 + y2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(den < 0, y1 - (y2 - y0) ** 2 / (8.0 * den), y1)
+
+
+def _grid_peak(kernel, *shape):
+    """Per-row peak of ``kernel(θ, *shape)`` over :data:`_PEAK_GRID`, refined by
+    :func:`_circ_peak_refine`. ``kernel`` takes the grid as a ``(1, ngrid)`` row
+    and each shape parameter as a ``(rows, 1)`` column and returns the
+    ``(rows, ngrid)`` block; the shapes broadcast to one length and are swept in
+    blocks of :data:`_PEAK_BLOCK_ROWS` rows. A kernel that omits a θ-free
+    normaliser returns the peak less that normaliser."""
+    cols = np.broadcast_arrays(*(np.asarray(s, dtype=float) for s in shape))
+    cols = [c.ravel() for c in cols]
+    m = cols[0].size
+    out = np.empty(m)
+    th = _PEAK_GRID[None, :]
+    for a in range(0, m, _PEAK_BLOCK_ROWS):
+        b = min(m, a + _PEAK_BLOCK_ROWS)
+        out[a:b] = _circ_peak_refine(kernel(th, *(c[a:b, None] for c in cols)))
+    return out
+
+
 # --- links (the contract's other half: resolving ``default_links`` names) ----
 # A link maps a parameter onto the unconstrained linear-predictor scale,
 # η = g(param). Every link resolved here is a ``hea.family.Link``, so one
@@ -212,14 +275,21 @@ class _RegressionReady:
 class TanHalfLink(Link):
     r"""Fisher–Lee tan-half link for a circular location parameter.
 
-    $$\eta = g(\mu) = \tan(\mu/2), \qquad
-      \mu = g^{-1}(\eta) = 2\arctan(\eta) \in (-\pi, \pi).$$
+    $$\eta = g(\mu) = \tan(\mu/2) + c, \qquad
+      \mu = g^{-1}(\eta) = 2\arctan(\eta - c) \in (-\pi, \pi),$$
+
+    with the η origin ``c = origin``; ``c = 0`` is the classical link.
 
     Maps the principal angle branch monotonically onto ℝ; a CL model offsets
     it by the intercept direction, ``μ_i = μ₀ + 2 arctan(x_iᵀβ)`` (Fisher &
     Lee 1992). ``tan(μ/2)`` is 2π-periodic in μ, so ``link`` returns the
     principal-branch η for any angle parameterization; the only singularity
     is ``μ ≡ π (mod 2π)``, the antipode of the offset.
+
+    ``origin`` moves only the linear predictor's value at μ = 0: μ, the
+    likelihood and every derivative with respect to μ are those of the
+    classical link. :func:`~pycircstat2.regression.circ_gam` uses it when it
+    centres a response (see ``_CENTER_ETA_ORIGIN`` there).
 
     Derivatives w.r.t. μ, in ``t = tan(μ/2)`` (so ``dt/dμ = (1+t²)/2``):
 
@@ -229,16 +299,22 @@ class TanHalfLink(Link):
     """
 
     name = "tanhalf"
+    # class-level default, so an instance pickled before `origin` existed
+    # still reads the classical link
+    origin = 0.0
+
+    def __init__(self, origin=0.0):
+        self.origin = float(origin)
 
     def link(self, mu):
-        return np.tan(0.5 * np.asarray(mu, dtype=float))
+        return np.tan(0.5 * np.asarray(mu, dtype=float)) + self.origin
 
     def linkinv(self, eta):
-        return 2.0 * np.arctan(np.asarray(eta, dtype=float))
+        return 2.0 * np.arctan(np.asarray(eta, dtype=float) - self.origin)
 
     def mu_eta(self, eta):
-        eta = np.asarray(eta, dtype=float)
-        return 2.0 / (1.0 + eta * eta)
+        t = np.asarray(eta, dtype=float) - self.origin
+        return 2.0 / (1.0 + t * t)
 
     def d2link(self, mu):
         t = np.tan(0.5 * np.asarray(mu, dtype=float))
@@ -344,6 +420,16 @@ class LogitHalfLink(Link):
 # the rest resolve to hea's implementations (log for κ > 0, logit for a
 # (0, 1)-bounded concentration such as the wrapped Cauchy ρ, identity for
 # unconstrained shape parameters).
+def _to_02pi(a):
+    """Wrap angle(s) to pycircstat2's [0, 2π) convention. Unlike a bare
+    ``np.mod(a, 2π)``, the float boundary is folded down: ``np.mod`` returns
+    *exactly* 2π for a tiny negative input (2π − ε rounds up), and a parameter of
+    exactly 2π trips the laws whose domain is half-open (``katojones``: μ and λ
+    in [0, 2π), so ``logpdf`` → NaN for every observation)."""
+    m = np.mod(np.asarray(a, dtype=float), 2.0 * np.pi)
+    return np.where(m >= 2.0 * np.pi, 0.0, m)
+
+
 _LINKS = {
     "tanhalf": TanHalfLink,
     "log": LogLink,
@@ -694,12 +780,14 @@ class CircularLL(GeneralFamily):
         """Inverse-link each LP into a book-named parameter dict. A tanhalf
         LP is a principal-branch angle in (−π, π); wrap it to [0, 2π) so the
         distribution's own domain checks pass (every tanhalf consumer is
-        2π-periodic in that parameter, so this changes nothing else)."""
+        2π-periodic in that parameter, so this changes nothing else). The wrap
+        folds the float boundary: a centred fit's location sits at μ ≈ 0, where
+        a bare ``np.mod`` turns −2e-17 into exactly 2π."""
         out = {}
         for name, link, eta in zip(self.params, self.links, etas):
             val = link.linkinv(eta)
             if link.name == "tanhalf":
-                val = np.mod(val, 2.0 * np.pi)
+                val = _to_02pi(val)
             out[name] = val
         return out
 
@@ -751,7 +839,10 @@ class CircularLL(GeneralFamily):
         return np.asarray(out, dtype=float)
 
     def ll(self, y, X, coef, wt=None, *, lpi, offset=None, deriv: int = 0,
-           d1b=None, d2b=None, fh=None, D=None) -> dict:
+           d1b=None, d2b=None, Hp=None, rank=0, fh=None, D=None) -> dict:
+        # `Hp` and `rank` complete mgcv's ll signature (gam.fit5 passes them at
+        # deriv = 4); the gamlss-type derivative assembly below does not read
+        # them.
         # Prior weights as a likelihood weight. mgcv's gamlss families receive
         # `wt` but drop it; circlss makes it count and so do we: a weighted
         # log-likelihood scales the objective and every per-observation
@@ -1049,7 +1140,7 @@ class CircularLL(GeneralFamily):
         if type == "response":
             return rsd
         params = {
-            name: (np.mod(fitted[:, j], 2.0 * np.pi)
+            name: (_to_02pi(fitted[:, j])
                    if self.links[j].name == "tanhalf" else fitted[:, j])
             for j, name in enumerate(self.params)
         }
@@ -1106,44 +1197,56 @@ class CircularLL(GeneralFamily):
 
     def _saturated_loglik(self, params, mu_hat, l_obs):
         """The saturated per-observation log-likelihood for the deviance
-        residual: the maximum achievable log-density. A single-location family
-        has a location-invariant peak height, so it is the grid maximum of the
-        log-density (:meth:`_peak_loglik`); the value at the location anchor
-        and at the datum bound it, keeping symmetric families bit-exact (their
-        mode *is* the location) and the reference never below the attained
-        value. A multi-location family (projected normal) is unimodal at the
-        fitted direction, so the anchor value is already the peak."""
-        l_loc = self._loglik_values(np.mod(mu_hat, 2.0 * np.pi), params)
+        residual: the maximum achievable log-density.
+
+        Where the density peaks at its location — a ``mode_at_location``
+        family, or the projected normal, unimodal at the fitted direction — that
+        is the log-density at the fitted location, which costs one vectorised
+        call. A skewed single-location family's peak leaves the location but
+        keeps a location-invariant height, :meth:`_peak_loglik`. The value at
+        the datum bounds the reference from below."""
+        l_loc = self._loglik_values(_to_02pi(mu_hat), params)
         locs = self.dist.params_by_role().get("location", [])
-        if len(locs) == 1:
-            return np.maximum(np.maximum(l_loc, self._peak_loglik(params, locs[0])),
-                              l_obs)
+        if len(locs) == 1 and not getattr(self.dist, "mode_at_location", False):
+            l_loc = np.maximum(l_loc, self._peak_loglik(params, locs[0]))
         return np.maximum(l_loc, l_obs)
 
-    def _peak_loglik(self, params, loc_name, ngrid: int = 1024):
-        """Grid maximum (parabola-refined) of the log-density over θ ∈ [0, 2π):
-        the location-invariant peak log-density, evaluated once per distinct
-        shape and broadcast back."""
+    def _peak_values(self, params):
+        """The distribution's peak log-density (its ``_peak_logpdf``) at
+        LP-named parameter values, or ``None`` when it has none. The seam a
+        subclass overrides alongside :meth:`_loglik_values` (KatoJonesLL
+        translates its chart coordinates)."""
+        peak = getattr(self.dist, "_peak_logpdf", None)
+        if peak is None:
+            return None
+        return np.asarray(peak(**params), dtype=float)
+
+    def _peak_loglik(self, params, loc_name):
+        """The location-invariant peak log-density, once per distinct shape and
+        broadcast back: the distribution's own ``_peak_logpdf`` where it has
+        one, otherwise :meth:`_grid_peak_loglik`."""
         uniq, inv, shape_names, _ = self._shape_groups(params, loc_name)
-        grid = np.linspace(0.0, 2.0 * np.pi, ngrid, endpoint=False)
+        rows = {loc_name: np.zeros(len(uniq))}
+        rows.update({nm: uniq[:, k] for k, nm in enumerate(shape_names)})
+        peaks = self._peak_values(rows)
+        if peaks is None:
+            return self._grid_peak_loglik(params, loc_name)
+        return peaks[inv]
+
+    def _grid_peak_loglik(self, params, loc_name):
+        """The peak log-density by brute force: the log-density on
+        :data:`_PEAK_GRID`, one distinct shape per call, refined by
+        :func:`_circ_peak_refine`. The fallback for a family that states neither
+        ``mode_at_location`` nor ``_peak_logpdf``, and the reference those are
+        checked against."""
+        uniq, inv, shape_names, _ = self._shape_groups(params, loc_name)
         peaks = np.empty(len(uniq))
         for i, row in enumerate(uniq):
-            pr = {loc_name: np.zeros(ngrid)}
-            pr.update({nm: np.full(ngrid, float(row[k]))
+            pr = {loc_name: np.zeros(_PEAK_NGRID)}
+            pr.update({nm: np.full(_PEAK_NGRID, float(row[k]))
                        for k, nm in enumerate(shape_names)})
-            ll = np.asarray(self._loglik_values(grid, pr), dtype=float)
-            j = int(np.argmax(ll))
-            y0, y1, y2 = ll[(j - 1) % ngrid], ll[j], ll[(j + 1) % ngrid]
-            denom = y0 - 2.0 * y1 + y2
-            # value at the vertex of the parabola through the grid argmax and
-            # its two circular neighbours. For samples at x = -1, 0, 1 that
-            # parabola has leading coeff A = denom/2, so the vertex correction
-            # is (y2 - y0)^2 / (8*denom) exactly — the 8 is not a fudge; 4 would
-            # double the step and overshoot the vertex (no better than the grid
-            # max). May sit a hair below y1 on a non-parabolic run; the
-            # _saturated_loglik guard keeps l_sat >= l_obs. Fall back to the grid
-            # max on a flat/degenerate run (denom >= 0).
-            peaks[i] = y1 - (y2 - y0) ** 2 / (8.0 * denom) if denom < 0 else y1
+            ll = self._loglik_values(_PEAK_GRID, pr)
+            peaks[i] = _circ_peak_refine(ll)[0]
         return peaks[inv]
 
     def __repr__(self):
@@ -1190,12 +1293,17 @@ class KatoJonesLL(CircularLL):
             "mu": params["mu"],
             "gamma": params["gamma"],
             "rho": np.hypot(a, b),
-            "lam": np.mod(np.arctan2(b, a), 2.0 * np.pi),
+            "lam": _to_02pi(np.arctan2(b, a)),
         }
 
     def _loglik_values(self, y, params):
         return np.asarray(
             self.dist.logpdf(y, **self._book_params(params)), dtype=float
+        )
+
+    def _peak_values(self, params):
+        return np.asarray(
+            self.dist._peak_logpdf(**self._book_params(params)), dtype=float
         )
 
     def _pearson_var(self, params):
@@ -2532,6 +2640,8 @@ class cardioid_gen(_RegressionReady, CircularContinuous):
     # only). Book names mu/rho are preserved; ρ is the mean resultant length,
     # bounded in (0, ½), so its default link is the scaled logit. ---
     param_roles = {"mu": "location", "rho": "concentration"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): keep rho off its 1/2 wall, where 1/P^2 blows the Hessian up.
     degen_penalty = (_degen_boundary_upper("rho", 0.5),)
@@ -3183,6 +3293,8 @@ class cartwright_gen(_RegressionReady, CircularContinuous):
     # only). Book names mu/zeta are preserved; ζ > 0 is an inverse
     # peakedness, so its default link is log. ---
     param_roles = {"mu": "location", "zeta": "concentration"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # (no `degen_penalty`: Cartwright's power-of-cosine has a bounded shape with no
     # boundary pathology under reweighting, so the circ_mix guard is a no-op here —
     # matching circlss, where cartlss declares no `degen`.)
@@ -3946,6 +4058,8 @@ class wrapnorm_gen(_RegressionReady, CircularContinuous):
     # only). Book names mu/rho are preserved; ρ is the mean resultant length,
     # bounded in (0, 1), so its default link is logit. ---
     param_roles = {"mu": "location", "rho": "concentration"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): keep the concentration rho off its upper wall (rho -> 1).
     degen_penalty = (_degen_boundary_upper("rho", 1.0),)
@@ -4745,6 +4859,8 @@ class wrapcauchy_gen(_RegressionReady, CircularContinuous):
     # only). Book names mu/rho are preserved; ρ is the mean resultant length,
     # bounded in (0, 1), so its default link is logit. ---
     param_roles = {"mu": "location", "rho": "concentration"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): exponential pull on the concentration rho toward 0 (uniform).
     degen_penalty = (_degen_linear("rho"),)
@@ -5385,6 +5501,8 @@ class vonmises_gen(_RegressionReady, CircularContinuous):
     # --- regression overlay (read by the regression engine
     # only). Book names mu/kappa are preserved; roles attach the default links. ---
     param_roles = {"mu": "location", "kappa": "concentration"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): exponential pull on kappa toward 0 (kappa -> Inf is the soft
     # degeneracy, where the data Hessian flattens rather than going singular).
@@ -5586,7 +5704,7 @@ class vonmises_gen(_RegressionReady, CircularContinuous):
         if k == 0:
             return complex(1.0, 0.0)
         ak = abs(k)
-        ratio = float(ive(ak, kappa) / ive(0, kappa))
+        ratio = float(_ive(ak, kappa) / _ive(0, kappa))
         value = ratio * np.exp(1j * ak * mu)
         return complex(np.conjugate(value)) if k < 0 else complex(value)
 
@@ -6535,8 +6653,9 @@ class projectednormal_gen(_RegressionReady, CircularContinuous):
         """First trigonometric moment in closed form (offset-normal
         resultant): with γ = ‖μ‖,
         m₁ = √(π/8)·γ·e^{−γ²/4}[I₀(γ²/4) + I₁(γ²/4)]·e^{i·atan2(μ₂, μ₁)},
-        evaluated with the scaled ``ive`` (the e^{−γ²/4} factor cancels
-        exactly). Higher |p| fall back to the quadrature base method."""
+        evaluated with the scaled Bessel function ``utils._ive`` (the
+        e^{−γ²/4} factor cancels exactly). Higher |p| fall back to the
+        quadrature base method."""
         if np.isscalar(p) and int(round(p)) == p and abs(int(round(p))) <= 1:
             shape_args, non_shape_kwargs = self._separate_shape_parameters(
                 args, kwargs, "trig_moment"
@@ -6549,7 +6668,7 @@ class projectednormal_gen(_RegressionReady, CircularContinuous):
                 return complex(1.0, 0.0)
             g2 = mu1 * mu1 + mu2 * mu2
             R = np.sqrt(np.pi / 8.0) * np.sqrt(g2) * (
-                ive(0, 0.25 * g2) + ive(1, 0.25 * g2)
+                _ive(0, 0.25 * g2) + _ive(1, 0.25 * g2)
             )
             value = R * np.exp(1j * np.arctan2(mu2, mu1))
             return complex(np.conjugate(value)) if k < 0 else complex(value)
@@ -6831,6 +6950,8 @@ class vonmises_flattopped_gen(_RegressionReady, CircularContinuous):
     # carry a grid-expectation term (the jplss `ℓ_κ = h_κ − E[h_κ]` pattern).
     # ν ∈ (−1,1) rides the tanh link. Reduction member ν=0 is plain `vmlss`. ---
     param_roles = {"mu": "location", "kappa": "concentration", "nu": "shape"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): kappa toward 0 (linear), peakedness nu off its +/-1 walls.
     degen_penalty = (_degen_linear("kappa"), _degen_boundary_sym("nu", 1.0))
@@ -7824,6 +7945,8 @@ class jonespewsey_gen(_RegressionReady, CircularContinuous):
     # value there — the value gap is O(κ) ≤ 1e-3 relative, and live scores in
     # that corner let the optimizer escape it. ---
     param_roles = {"mu": "location", "kappa": "concentration", "psi": "shape"}
+    # symmetric and unimodal about mu: the peak log-density is the value at mu
+    mode_at_location = True
     # size-aware MAP degeneracy guard (reweighted circ_mix M-step; inert
     # otherwise): kappa toward 0 (linear) and a firmer ridge (scale 30) on the
     # Jones-Pewsey shape psi toward 0 (= von Mises), keeping its quadrature
@@ -9052,7 +9175,7 @@ def _jp_cos_moment(kappa: float, psi: float, q: int) -> float:
     if kappa < _JP_KAPPA_TOL:
         return 0.0
     if abs(psi) < _JP_PSI_TOL:
-        return float(ive(q, kappa) / ive(0, kappa))
+        return float(_ive(q, kappa) / _ive(0, kappa))
     nodes, wts = _jp_gl_panels(kappa, psi)
     e = wts * np.exp(_jp_log_kernel(nodes, kappa, psi) - kappa)
     denom = max(float(np.sum(e)), np.finfo(float).tiny)
@@ -9565,6 +9688,24 @@ class jonespewsey_sineskewed_gen(_RegressionReady, CircularContinuous):
             Logarithm of the probability density function evaluated at `x`.
         """
         return super().logpdf(x, xi, kappa, psi, lmbd, *args, **kwargs)
+
+    def _peak_logpdf(self, xi, kappa, psi, lmbd):
+        """Per-element peak log-density ``max_θ logpdf(θ)``: the skew-tilted
+        log-kernel ``h(φ) + log1p(λ sin φ)`` gridded by :func:`_grid_peak`, plus
+        the log-normaliser once per element (it does not depend on θ). Mirrors
+        the per-observation branches of :meth:`_logpdf`; ``xi`` only shifts the
+        density and is ignored."""
+
+        def kernel(th, k, p, lm):
+            h = _jp_score_terms(th, k, p, second=False)["h"]
+            h = np.where(np.abs(p) < _JP_PSI_TOL, k * np.cos(th), h)
+            h = np.where(k < _JP_KAPPA_TOL, 0.0, h)
+            with np.errstate(divide="ignore"):
+                return h + np.log1p(lm * np.sin(th))
+
+        _, k, p, lm = (np.ravel(v) for v in np.broadcast_arrays(
+            *(np.asarray(v, dtype=float) for v in (xi, kappa, psi, lmbd))))
+        return _grid_peak(kernel, k, p, lm) + _jp_log_c_vec(k, p)
 
     def trig_moment(self, p: int = 1, *args, **kwargs) -> complex:
         """Trigonometric moment via the exact sine-skewing relation (book
@@ -10293,6 +10434,21 @@ class jonespewsey_asym_gen(_RegressionReady, CircularContinuous):
         """
         return super().logpdf(x, xi, kappa, psi, nu, *args, **kwargs)
 
+    def _peak_logpdf(self, xi, kappa, psi, nu):
+        """Per-element peak log-density ``max_θ logpdf(θ)``: the log-kernel at
+        the warped angle ``h(φ + ν cos φ)`` gridded by :func:`_grid_peak`, plus
+        the log-normaliser once per element (it does not depend on θ). Mirrors
+        :func:`_ajp_logpdf_vec`; ``xi`` only shifts the density and is
+        ignored."""
+
+        def kernel(th, k, p, n):
+            h = _jp_score_terms(th + n * np.cos(th), k, p, second=False)["h"]
+            return np.where(np.abs(k) < _JP_KAPPA_TOL, 0.0, h)
+
+        _, k, p, n = (np.ravel(v) for v in np.broadcast_arrays(
+            *(np.asarray(v, dtype=float) for v in (xi, kappa, psi, nu))))
+        return _grid_peak(kernel, k, p, n) + _jp_log_c_asym_vec(k, p, n)
+
     def _cdf(self, x, xi, kappa, psi, nu):
         wrapped = self._wrap_angles(x)
         arr = np.asarray(wrapped, dtype=float)
@@ -10694,7 +10850,7 @@ class jonespewsey_asym_gen(_RegressionReady, CircularContinuous):
                 return np.inf
             if not (psi_low <= psi_param <= psi_high):
                 return np.inf
-            if not (nu_low <= nu_param < nu_high):
+            if not (nu_low <= nu_param <= nu_high):
                 return np.inf
             xi_wrapped = float(np.mod(xi_param, 2.0 * np.pi))
             pdf_vals = self.pdf(x, xi_wrapped, kappa_param, psi_param, nu_param)
@@ -11479,6 +11635,18 @@ class inverse_batschelet_gen(_RegressionReady, CircularContinuous):
             Logarithm of the probability density function evaluated at `x`.
         """
         return super().logpdf(x, xi, kappa, nu, lmbd, *args, **kwargs)
+
+    def _peak_logpdf(self, xi, kappa, nu, lmbd):
+        """Per-element peak log-density ``max_θ logpdf(θ) = κ + log c(κ, λ)``,
+        in closed form: the log-kernel ``κ cos A`` reaches its maximum κ where
+        the warped angle ``A`` is 0, which the two warps (bijections of the
+        circle) always attain, so neither ``ν`` nor ``ξ`` changes the height.
+        The circlss ``ibslss`` saturated reference."""
+        _, k, _, lm = (np.ravel(v) for v in np.broadcast_arrays(
+            *(np.asarray(v, dtype=float) for v in (xi, kappa, nu, lmbd))))
+        k = np.clip(k, 0.0, _INVBAT_KAPPA_UPPER)
+        return np.where(k <= _INVBAT_KAPPA_TOL, -np.log(2.0 * np.pi),
+                        k + _invbat_log_c_vec(k, lm))
 
     def _cdf(self, x, xi, kappa, nu, lmbd):
         wrapped = self._wrap_angles(x)
@@ -13759,10 +13927,10 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         scalar_input = x_arr.ndim == 0
         flat = x_arr.reshape(-1)
 
-        mu_val = float(np.mod(self._scalar_param(mu), 2.0 * np.pi))
+        mu_val = float(_to_02pi(self._scalar_param(mu)))
         gamma_val = float(np.clip(self._scalar_param(gamma), 0.0, 1.0 - 1e-12))
         rho_val = float(np.clip(self._scalar_param(rho), 0.0, 1.0 - 1e-12))
-        lam_val = float(np.mod(self._scalar_param(lam), 2.0 * np.pi))
+        lam_val = float(_to_02pi(self._scalar_param(lam)))
 
         if gamma_val <= _KJ_GAMMA_TOL:
             cdf_flat = flat / (2.0 * np.pi)
@@ -13849,11 +14017,28 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         """
         return super().logpdf(x, mu, gamma, rho, lam, *args, **kwargs)
 
+    def _peak_logpdf(self, mu, gamma, rho, lam):
+        """Per-element peak log-density ``max_θ logpdf(θ)``, the closed-form
+        log-density of :meth:`_pdf` gridded by :func:`_grid_peak` (the density
+        carries no separate normaliser). ``mu`` only shifts the density and is
+        ignored."""
+
+        def kernel(th, g, r, lm):
+            denom = np.clip(1.0 + r**2 - 2.0 * r * np.cos(th - lm), 1e-15, None)
+            pdf = (1.0 + 2.0 * g * (np.cos(th) - r * np.cos(lm)) / denom) / (
+                2.0 * np.pi
+            )
+            return np.log(np.clip(pdf, np.finfo(float).tiny, None))
+
+        _, g, r, lm = (np.ravel(v) for v in np.broadcast_arrays(
+            *(np.asarray(v, dtype=float) for v in (mu, gamma, rho, lam))))
+        return _grid_peak(kernel, g, r, lm)
+
     def _ppf(self, q, mu, gamma, rho, lam):
-        mu_val = float(np.mod(self._scalar_param(mu), 2.0 * np.pi))
+        mu_val = float(_to_02pi(self._scalar_param(mu)))
         gamma_val = float(np.clip(self._scalar_param(gamma), 0.0, 1.0 - 1e-12))
         rho_val = float(np.clip(self._scalar_param(rho), 0.0, 1.0 - 1e-12))
-        lam_val = float(np.mod(self._scalar_param(lam), 2.0 * np.pi))
+        lam_val = float(_to_02pi(self._scalar_param(lam)))
 
         q_arr = np.asarray(q, dtype=float)
         if q_arr.size == 0:
@@ -14098,7 +14283,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         else:
             r2 = np.hypot(alpha2_proj, beta2_proj)
             rho_hat = float(np.clip(r2 / max(gamma_hat, 1e-12), 0.0, 1.0 - 1e-9))
-            lam_hat = float(np.mod(np.arctan2(beta2_proj, alpha2_proj), 2.0 * np.pi))
+            lam_hat = float(_to_02pi(np.arctan2(beta2_proj, alpha2_proj)))
             if rho_hat < self._moment_tolerance:
                 lam_hat = 0.0
 
@@ -14185,7 +14370,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         if r2 <= tol:
             lam = 0.0
         else:
-            lam = float(np.mod(np.arctan2(beta2, alpha2), 2.0 * np.pi))
+            lam = float(_to_02pi(np.arctan2(beta2, alpha2)))
         return rho, lam
 
     @staticmethod
@@ -14239,7 +14424,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         lam = float(lam)
         gamma = np.clip(gamma, 0.0, 1.0 - 1e-12)
         rho = np.clip(rho, 0.0, 1.0 - 1e-12)
-        lam = float(np.mod(lam, 2.0 * np.pi))
+        lam = float(_to_02pi(lam))
 
         if gamma >= 1.0 - 1e-12:
             return 0.0, 0.0
@@ -14248,7 +14433,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         delta_cos = rho * np.cos(lam) - gamma
         delta_sin = rho * np.sin(lam)
         s = float(np.clip(np.hypot(delta_cos, delta_sin) / denom, 0.0, 1.0 - 1e-9))
-        phi = float(np.mod(np.arctan2(delta_sin, delta_cos), 2.0 * np.pi))
+        phi = float(_to_02pi(np.arctan2(delta_sin, delta_cos)))
         if s < katojones_gen._moment_tolerance:
             phi = 0.0
         return s, phi
@@ -14257,7 +14442,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
     def _rho_lam_from_aux(gamma, s, phi):
         gamma = float(np.clip(gamma, 0.0, 1.0 - 1e-9))
         s = float(np.clip(s, 0.0, 1.0 - 1e-9))
-        phi = float(np.mod(phi, 2.0 * np.pi))
+        phi = float(_to_02pi(phi))
 
         cos_phi = np.cos(phi)
         sin_phi = np.sin(phi)
@@ -14266,14 +14451,14 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         rho_cos = gamma + delta_cos
         rho_sin = delta_sin
         rho = float(np.clip(np.hypot(rho_cos, rho_sin), 0.0, 1.0 - 1e-9))
-        lam = float(np.mod(np.arctan2(rho_sin, rho_cos), 2.0 * np.pi))
+        lam = float(_to_02pi(np.arctan2(rho_sin, rho_cos)))
         return rho, lam
 
     def _get_series_terms(self, mu, gamma, rho, lam):
-        mu_val = float(np.mod(self._scalar_param(mu), 2.0 * np.pi))
+        mu_val = float(_to_02pi(self._scalar_param(mu)))
         gamma_val = float(np.clip(self._scalar_param(gamma), 0.0, 1.0 - 1e-12))
         rho_val = float(np.clip(self._scalar_param(rho), 0.0, 1.0 - 1e-12))
-        lam_val = float(np.mod(self._scalar_param(lam), 2.0 * np.pi))
+        lam_val = float(_to_02pi(self._scalar_param(lam)))
 
         key = self._normalization_cache_key(mu_val, gamma_val, rho_val, lam_val)
         if key is None:
@@ -14313,7 +14498,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         p = np.arange(1, P + 1, dtype=float)
         rho_pows = rho_val ** (p - 1.0)
         coeffs = gamma_val * rho_pows / p
-        phases = np.mod(p * mu + (p - 1.0) * lam, 2.0 * np.pi)
+        phases = _to_02pi(p * mu + (p - 1.0) * lam)
         anchor = -(1.0 / np.pi) * np.sum(coeffs * np.sin(phases))
 
         return {
@@ -14362,7 +14547,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         mu0, gamma0, rho0, lam0 = initial
         mu0 = self._wrap_direction(float(mu0))
         gamma0 = float(np.clip(gamma0, 1e-6, 1.0 - 1e-6))
-        lam0 = float(np.mod(lam0, 2.0 * np.pi))
+        lam0 = float(_to_02pi(lam0))
         rho0 = float(np.clip(rho0, 0.0, 1.0 - 1e-6))
         if rho0 < self._moment_tolerance:
             rho0 = 0.0
@@ -14375,7 +14560,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
             mu = self._wrap_direction(float(mu))
             gamma = float(np.clip(gamma, 1e-6, 1.0 - 1e-9))
             s = float(np.clip(s, 0.0, 1.0 - 1e-9))
-            phi = float(np.mod(phi, 2.0 * np.pi))
+            phi = float(_to_02pi(phi))
             rho, lam = self._rho_lam_from_aux(gamma, s, phi)
             if not self._argcheck(mu, gamma, rho, lam):
                 return 1e12
@@ -14420,7 +14605,7 @@ class katojones_gen(_RegressionReady, CircularContinuous):
         mu_hat = self._wrap_direction(float(mu_hat))
         gamma_hat = float(np.clip(gamma_hat, 0.0, 1.0 - 1e-9))
         s_hat = float(np.clip(s_hat, 0.0, 1.0 - 1e-9))
-        phi_hat = float(np.mod(phi_hat, 2.0 * np.pi))
+        phi_hat = float(_to_02pi(phi_hat))
         rho_hat, lam_hat = self._rho_lam_from_aux(gamma_hat, s_hat, phi_hat)
 
         estimates = (mu_hat, gamma_hat, rho_hat, lam_hat)

@@ -229,14 +229,12 @@ def test_vmftlss_recovers_covariate_shape():
 
 
 def test_ajplss_intercept_only_is_mle():
-    """End-to-end gate for the asymmetric-extended JP *lss family. The marginal
-    `jonespewsey_asym.fit` is an unreliable reference here — its generic
-    optimizer from a symmetric seed gets stuck on the hard 4-parameter aeJP
-    likelihood — so instead we assert the intercept-only `ajplss` GAM attains a
-    sample log-likelihood that *dominates* both the generating parameters and
-    `.fit` (the defining property of the MLE: no point scores higher). This
-    pins the full (κ,ψ,ν) normalizer-moments block at a genuinely asymmetric
-    (ν≠0) optimum."""
+    """End-to-end gate for the asymmetric-extended JP *lss family. The
+    intercept-only `ajplss` GAM and the marginal `jonespewsey_asym.fit` are two
+    routes to the same MLE: their log-likelihoods agree, both dominate the
+    generating parameters (no point scores higher than the MLE), and the
+    estimate recovers the true asymmetry. This pins the full (κ,ψ,ν)
+    normalizer-moments block at a genuinely asymmetric (ν≠0) optimum."""
     from pycircstat2.distributions import ajplss, jonespewsey_asym
     from pycircstat2.regression import circ_gam
 
@@ -261,7 +259,7 @@ def test_ajplss_intercept_only_is_mle():
     ll_truth = ll([truth["xi"], truth["kappa"], truth["psi"], truth["nu"]])
     ll_marg = ll(list(jonespewsey_asym.fit(theta)))
     assert ll_gam >= ll_truth - 1e-3  # MLE dominates the generating params
-    assert ll_gam >= ll_marg - 1e-3  # ... and the marginal fitter
+    assert ll_gam == pytest.approx(ll_marg, abs=1e-3)  # one MLE, two routes
     # recovers the true asymmetry/shape (not a degenerate symmetric optimum)
     assert abs(fit[2] - truth["psi"]) < 0.25
     assert abs(fit[3] - truth["nu"]) < 0.2
@@ -783,6 +781,22 @@ def test_circ_gam_family_default_is_vmlss():
     assert np.isclose(float(g1.logLik), float(g2.logLik), rtol=1e-10)
 
 
+def test_circ_gam_default_optimizer_runs_the_smoothing_search():
+    """The default outer optimizer (Newton, which calls ``ll`` at its deepest
+    derivative order with every keyword of the engine's contract) completes
+    its search and lands on the REML score the EFS search reaches."""
+    rng = np.random.default_rng(0)
+    n = 400
+    x = rng.uniform(0.0, 1.0, n)
+    theta = np.mod(rng.vonmises(np.sin(2 * np.pi * x), 4.5) + np.pi, 2 * np.pi)
+    df = pl.DataFrame({"theta": theta, "x": x})
+    g = circ_gam("theta ~ s(x)", df, family=vmlss)
+    assert g.outer_info["conv"] == "full convergence"
+    assert g.outer_info["iter"] > 0
+    e = circ_gam("theta ~ s(x)", df, family=vmlss, optimizer=("efs",))
+    assert np.isclose(float(g.REML_criterion), float(e.REML_criterion), rtol=1e-5)
+
+
 # --- center=TRUE: rotate the response off the tan-half wall -----------------
 # Ported from circlss's test-circ_gam.R "center = TRUE machinery" block: the
 # reference chooser, the wall-column gate, the response rotate-back, and an
@@ -924,6 +938,75 @@ def test_circ_gam_center_numeric_and_wall_free_family():
     # pnlss has no wall: center=True is a no-op even with mass on θ = π
     gp = circ_gam(["theta ~ 1", "~ 1"], df, family=pnlss)
     assert gp.circ_center == 0.0
+
+
+@pytest.mark.parametrize("log_kappa_start", [-1.0, -0.3, 0.0, 0.3, 1.0])
+def test_circ_gam_intercept_only_fit_reaches_the_mle_from_every_start(log_kappa_start):
+    """gam.fit5 caps each Newton step at a tenth of the coefficient norm and
+    calls a fit converged once it reaches maxit. With the centred location
+    intercept at η = 0, an intercept-only fit whose log κ had to change sign
+    shrank toward 0 by 0.9 a step and was returned there as converged: from
+    log κ = +0.3 it gave 2e-10 against an optimum of −0.999, with no warning.
+    At η origin 1 the norm stays ≥ 1 and every start reaches the vM MLE: the
+    location at the circular mean (η = 1 in the centred frame) and κ the root
+    of A1(κ) = R̄."""
+    from scipy.optimize import brentq
+
+    import pycircstat2.regression as rg
+
+    rng = np.random.default_rng(0)
+    y = np.mod(rng.vonmises(1.0, 0.5, 40), 2 * np.pi)
+    df = pl.DataFrame({"rad": y})
+    # the location starts at the circular mean, which is η = origin once the
+    # response is centred
+    f = circ_gam("rad ~ 1", df, family="vmlss",
+                 start=np.array([rg._CENTER_ETA_ORIGIN, log_kappa_start]))
+    rbar = np.hypot(np.mean(np.cos(y)), np.mean(np.sin(y)))
+    kappa = brentq(lambda k: A1(k) - rbar, 1e-10, 1e3, xtol=1e-14)
+    coef = np.asarray(f.coef, dtype=float)
+    assert coef[1] == pytest.approx(np.log(kappa), abs=1e-6)
+    assert coef[0] == pytest.approx(rg._CENTER_ETA_ORIGIN, abs=1e-6)
+
+
+def test_circ_gam_center_moves_only_the_location_eta_origin(monkeypatch):
+    """A centred fit's location link is μ = 2·arctan(η − 1). Against the same
+    centred fit at the classical origin the location intercept is 1 higher and
+    nothing else moves: the smooth, the smoothing parameter and every
+    response-scale prediction are unchanged, because the unpenalised intercept
+    absorbs the shift exactly. ``center=False`` keeps the classical link, also
+    when handed a centred fit's own family, and the module family is never
+    modified."""
+    import pycircstat2.regression as rg
+
+    rng = np.random.default_rng(6)
+    n = 300
+    x = rng.uniform(0.0, 1.0, n)
+    theta = np.mod(1.0 + 0.6 * np.sin(2 * np.pi * x) + rng.vonmises(0.0, 6.0, n),
+                   2 * np.pi)
+    df = pl.DataFrame({"theta": theta, "x": x})
+    form = ["theta ~ s(x)", "~ s(x)"]
+    g = circ_gam(form, df)
+    assert g.family.links[0].origin == 1.0
+    assert vmlss.links[0].origin == 0.0
+
+    monkeypatch.setattr(rg, "_CENTER_ETA_ORIGIN", 0.0)
+    g0 = circ_gam(form, df)
+    monkeypatch.undo()
+    assert g0.family.links[0].origin == 0.0
+    assert g0.circ_center == g.circ_center
+    shift = np.zeros(np.asarray(g.coef).size)
+    shift[0] = 1.0
+    np.testing.assert_allclose(np.asarray(g.coef), np.asarray(g0.coef) + shift,
+                               atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g.sp), np.asarray(g0.sp), rtol=1e-4)
+    nd = pl.DataFrame({"x": np.linspace(0.0, 1.0, 50)})
+    np.testing.assert_allclose(np.asarray(g.predict(nd, type="response")),
+                               np.asarray(g0.predict(nd, type="response")),
+                               atol=1e-6)
+
+    u = circ_gam(form, df, family=g.family, center=False)
+    assert u.family.links[0].origin == 0.0
+    assert u.circ_center == 0.0
 
 
 # --- geometry classification, print header, front-end weights ---------------
@@ -1119,6 +1202,12 @@ def test_circ_bam_kjlss_four_lp_rail_parity():
     b = circ_bam(form, df, family="kjlss")
     assert b.converged
     assert abs(float(g.logLik) - float(b.logLik)) < 1e-6
+    # and the shared value is the optimum, not a shared start: the uncentred
+    # fit starts elsewhere, in another frame, and reaches the same likelihood
+    # (KJ's μ is a location parameter, so the intercept-only MLE is
+    # rotation-equivariant)
+    u = circ_gam(form, df, family="kjlss", center=False)
+    assert abs(float(g.logLik) - float(u.logLik)) < 1e-6
 
 
 # ===========================================================================
@@ -1489,6 +1578,50 @@ def test_pvonmises_matches_numerical_vonmises_cdf():
     grid = mu + np.linspace(-np.pi, np.pi, 200)
     u = _pvonmises(grid, mu, kappa)
     assert np.all(np.diff(u) >= -1e-12) and u.min() >= 0 and u.max() <= 1
+
+
+def test_pvonmises_is_exact_at_high_concentration():
+    """From κ = 50 the PIT uses the expansion in z = 2√κ·sin(t/2) rather
+    than the Fourier series, whose ratios decay like e^{−j²/2κ}: cut at j = 60,
+    the series is off by 7e-3 at κ = 1000 and gives F(−2 sd) = 0.164 instead of
+    0.0228 at κ = 1e4. Pinned against quadrature of e^{−2κ·sin²(t/2)} (no
+    cos t − 1 cancellation) from κ = 20 to 1e12; continuous at the switch, and
+    a mixed-κ vector gives its elements' values."""
+    import warnings
+
+    from scipy.integrate import quad
+    from scipy.special import i0e
+
+    from pycircstat2.regression import _PVM_SERIES_KAPPA_MAX, _pvonmises
+
+    def ref(d, kappa):
+        sd = 1.0 / np.sqrt(kappa)
+        cuts = [c for c in sd * np.array([-12.0, -4.0, -1.0, 0.0, 1.0, 4.0])
+                if -np.pi < c < d]
+        edges = [-np.pi, *cuts, d]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tot = sum(quad(lambda t: np.exp(-2.0 * kappa * np.sin(0.5 * t) ** 2),
+                           a, b, epsabs=1e-300, epsrel=1e-13, limit=400)[0]
+                      for a, b in zip(edges[:-1], edges[1:]))
+        return tot / (2.0 * np.pi * i0e(kappa))
+
+    for kappa in (20.0, 49.9, 50.0, 300.0, 1e3, 1e4, 1e6, 1e12):
+        sd = 1.0 / np.sqrt(kappa)
+        for d in sd * np.array([-5.0, -2.0, -0.3, 0.0, 0.7, 3.0]):
+            assert _pvonmises(d, 0.0, kappa) == pytest.approx(
+                ref(d, kappa), abs=1e-13)
+    assert _pvonmises(-0.02, 0.0, 1e4) == pytest.approx(0.022753, abs=1e-6)
+    g = np.linspace(-3.0, 3.0, 61)
+    k0 = _PVM_SERIES_KAPPA_MAX
+    np.testing.assert_allclose(_pvonmises(g, 0.0, k0),
+                               _pvonmises(g, 0.0, np.nextafter(k0, 0.0)),
+                               rtol=0, atol=1e-14)
+    ks = np.array([0.3, 49.99, 50.0, 1e4, 7.0, 1e9])
+    th = np.array([0.2, -1.0, 0.05, 0.01, 3.0, -1e-4])
+    np.testing.assert_allclose(_pvonmises(th, 0.0, ks),
+                               [_pvonmises(t, 0.0, k) for t, k in zip(th, ks)],
+                               rtol=0, atol=1e-15)
 
 
 def test_watson_u2_uniform_grid_is_exact_floor():

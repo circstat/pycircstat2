@@ -496,7 +496,8 @@ def test_concentration_different():
         mu=0, kappa=1, size=50, random_state=rng
     )  # Lower concentration
 
-    result = concentration_test(alpha1, alpha2)
+    with pytest.warns(RuntimeWarning, match="resultant vector length"):
+        result = concentration_test(alpha1, alpha2)
 
     assert result.pval < 0.05, f"Expected small p-value, but got {result.pval}"
 
@@ -507,7 +508,8 @@ def test_concentration_high_dispersion():
     alpha1 = np.random.uniform(0, 2 * np.pi, 50)  # Uniformly spread
     alpha2 = np.random.uniform(0, 2 * np.pi, 50)
 
-    result = concentration_test(alpha1, alpha2)
+    with pytest.warns(RuntimeWarning, match="resultant vector length"):
+        result = concentration_test(alpha1, alpha2)
 
     assert result.pval > 0.05, (
         f"Unexpectedly small p-value: {result.pval}, should not reject H0."

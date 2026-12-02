@@ -629,6 +629,91 @@ def test_circ_mix_objective_matches_closed_form():
     assert _mix_objective(state, 2.0) == pytest.approx(200 + 2 * 5)  # AIC-like
 
 
+def test_circ_mix_restarts_keep_the_smallest_objective(monkeypatch):
+    """Restarts are ranked on J, the comparator that also chooses K. A run that
+    reaches a higher log-likelihood by spending more edf loses to a leaner run
+    with a smaller J, and basin hits count runs at the kept J."""
+    import pycircstat2.clustering as cl
+
+    def state(loglik, edf):
+        return {"K": 2, "loglik": loglik, "components": [
+            _MixComponent(_FakeFit([0.0], [edf / 2], sp=[1.0])),
+            _MixComponent(_FakeFit([0.0], [edf / 2], sp=[1.0])),
+        ]}
+
+    # loglik / total edf: the wiggly run has the best loglik, the lean run the
+    # best J at lam = log(100): 200 + 4.605 * 21 = 296.7 vs 202 + 4.605 * 7 = 234.2
+    runs = iter([state(-100.0, 20.0), state(-101.0, 6.0), state(-101.0, 6.0)])
+    monkeypatch.setattr(cl, "_mix_em_once", lambda *a, **k: next(runs))
+    lam = float(np.log(100))
+    best = cl._mix_restarts(None, None, None, 2, CircMixControl(), "y", 3,
+                            None, 100, cl._mix_rng(1), lam)
+    assert best["loglik"] == -101.0
+    np.testing.assert_allclose(best["restart_lls"], [-100.0, -101.0, -101.0])
+    np.testing.assert_allclose(best["restart_J"],
+                               [200 + 21 * lam, 202 + 7 * lam, 202 + 7 * lam])
+    assert best["basin_hits"] == 2
+
+
+# ---- penalty="fixed": the smoothing parameters tied at the initial partition #
+
+def _crossing_curves(n=300, seed=4):
+    """Two curves μ = ±1.2·sin(πx) that cross at x = 0 and x = ±1."""
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(-1.0, 1.0, n)
+    z = rng.integers(0, 2, n)
+    mu = np.where(z == 0, 1.2, -1.2) * np.sin(np.pi * x)
+    y = np.mod(mu + rng.vonmises(0.0, 8.0, n), 2 * np.pi)
+    return pl.DataFrame({"y": y, "x": x})
+
+
+def test_mix_tied_sp_partition_is_restart_ones():
+    """The pilot draws its partition from a generator seeded like restart 1's:
+    the first of ``_mix_seeds(rng, R)`` is the single draw the pilot takes."""
+    import pycircstat2.clustering as cl
+
+    for seed in (1, 7, 2024):
+        assert (cl._mix_seeds(cl._mix_rng(seed), 1)[0]
+                == cl._mix_seeds(cl._mix_rng(seed), 10)[0])
+
+
+def test_mix_tied_sp_minimises_the_summed_reml_at_the_initial_partition():
+    """On crossing curves the pooled response is nearly flat, so a single fit
+    on all the data smooths hard; the tied pilot instead minimises the
+    components' summed REML criterion at the initial partition, so it sits far
+    below the pooled value and no nearby shared sp scores better there. With
+    K = 1 the partition is the whole sample and the two coincide."""
+    import pycircstat2.clustering as cl
+    from hea.R.rng import RMersenneTwister
+
+    df = _crossing_curves()
+    ctl = CircMixControl(seed=1, penalty="fixed")
+    grp = np.arange(df.height)
+    pooled = cl._mix_pooled_sp("y ~ s(x)", df, vmlss)
+    tied = cl._mix_tied_sp("y ~ s(x)", df, vmlss, 2, ctl, grp, df.height)
+    assert tied.shape == pooled.shape == (1,)
+    assert tied[0] < pooled[0] / 20
+
+    rng = RMersenneTwister(int(cl._mix_seeds(cl._mix_rng(ctl.seed), 1)[0]))
+    feat = cl._mix_init_features("y ~ s(x)", df, vmlss, grp, df.height)
+    g = cl._mix_init_gamma(ctl.init, feat, 2, df.height, rng)
+
+    def summed_reml(sp):
+        return sum(
+            float(cl._mix_fit_component(
+                "y ~ s(x)", df, vmlss, weights=np.maximum(g[:, k], ctl.wfloor),
+                sp=np.array([sp])).fit.REML_criterion)
+            for k in range(2))
+
+    at = summed_reml(tied[0])
+    assert at <= summed_reml(tied[0] * np.exp(0.5))
+    assert at <= summed_reml(tied[0] * np.exp(-0.5))
+    assert at < summed_reml(pooled[0])
+
+    np.testing.assert_array_equal(
+        cl._mix_tied_sp("y ~ s(x)", df, vmlss, 1, ctl, grp, df.height), pooled)
+
+
 # ---- the control object --------------------------------------------------- #
 
 def test_circ_mix_control_defaults_and_guards():
@@ -1037,14 +1122,13 @@ def test_circ_mix_circ_plot_density_and_joint_cells():
 @pytest.mark.parametrize("shift", [0.0, 1.0, np.pi, -2.0])
 def test_mix_moment_start_lands_on_the_weighted_moments(shift):
     """The retry start must carry the component's OWN weighted moments into the
-    frame the retry will fit in -- for a centred component and an uncentred one
-    alike.
+    frame the retry will fit in, wherever the component's mean sits.
 
-    The location is the part that can go wrong: circ_gam only rotates a response
-    that hugs the tan-half wall, so a component clear of the wall is fitted
-    uncentred and a location of 0 there means direction 0, not "my own mean".
-    Sweeping ``shift`` walks the data through both regimes; the invariant is the
-    same in each.
+    The location is the part that can go wrong: circ_gam rotates each response
+    by its own weighted mean and fits its location on the η scale of a link
+    with origin 1, so a start read off another frame or another η origin points
+    somewhere else. Sweeping ``shift`` walks the mean round the circle; the
+    invariant is the same at each.
     """
     rng = np.random.default_rng(11)
     y = np.mod(rng.vonmises(0.0, 6.0, 200) + shift, 2 * np.pi)
@@ -1054,8 +1138,10 @@ def test_mix_moment_start_lands_on_the_weighted_moments(shift):
     cp = _MixComponent(fit)
 
     ms = np.asarray(_mix_moment_start(cp, w), dtype=float)
-    # the start's implied direction, carried back to the ORIGINAL frame
-    mu_start = np.angle(np.exp(1j * (2 * np.arctan(ms[0]) + fit.circ_center)))
+    # the start's implied direction, through the fit's own location link and
+    # carried back to the ORIGINAL frame
+    mu_fit = float(fit.family.links[0].linkinv(ms[0]))
+    mu_start = np.angle(np.exp(1j * (mu_fit + fit.circ_center)))
     mu_w = float(np.arctan2(np.sum(w * np.sin(y)), np.sum(w * np.cos(y))))
     assert np.angle(np.exp(1j * (mu_start - mu_w))) == pytest.approx(0.0, abs=1e-9)
 
@@ -1076,6 +1162,7 @@ def test_mix_moment_start_respects_center_false():
     assert fu.circ_center == 0.0
     ms = np.asarray(_mix_moment_start(_MixComponent(fu), w, center=False), dtype=float)
     mu_w = float(np.arctan2(np.sum(w * np.sin(y)), np.sum(w * np.cos(y))))
+    assert fu.family.links[0].origin == 0.0  # uncentred: the classical link
     assert 2 * np.arctan(ms[0]) == pytest.approx(mu_w, abs=1e-9)
 
 

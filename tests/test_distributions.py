@@ -2453,6 +2453,59 @@ def test_tanhalf_dlink_chain_matches_finite_difference():
     np.testing.assert_allclose(link.d4link(mu), fd_g4, rtol=1e-6, atol=1e-8)
 
 
+@pytest.mark.parametrize("origin", [1.0, -2.5])
+def test_tanhalf_origin_moves_only_the_eta_origin(origin):
+    """``TanHalfLink(origin=c)`` is η = tan(μ/2) + c: the classical link's μ,
+    shifted along η. ``link(0) = c``; ``linkinv`` inverts ``link``; ``mu_eta``
+    is still d linkinv/dη, and the μ-derivatives ``d2link``…``d4link`` are the
+    classical link's, so every likelihood derivative a fit sees is unchanged."""
+    link, base = TanHalfLink(origin), TanHalfLink()
+    assert float(link.link(0.0)) == origin
+    mu = np.linspace(-np.pi + 1e-3, np.pi - 1e-3, 101)
+    np.testing.assert_allclose(link.link(mu), base.link(mu) + origin, atol=1e-12)
+    np.testing.assert_allclose(link.linkinv(link.link(mu)), mu, atol=1e-12)
+    eta = np.linspace(-8.0, 8.0, 81) + origin
+    h = 1e-6
+    fd = (link.linkinv(eta + h) - link.linkinv(eta - h)) / (2 * h)
+    np.testing.assert_allclose(link.mu_eta(eta), fd, atol=1e-8)
+    np.testing.assert_allclose(link.mu_eta(link.link(mu)), base.mu_eta(base.link(mu)),
+                               rtol=1e-12)
+    for d in ("d2link", "d3link", "d4link"):
+        np.testing.assert_array_equal(getattr(link, d)(mu), getattr(base, d)(mu))
+    assert TanHalfLink().origin == 0.0
+
+
+def test_to_02pi_folds_the_float_boundary():
+    """``np.mod`` of a tiny negative angle is exactly 2π; ``_to_02pi`` folds
+    it to 0, so a wrapped angle is always in [0, 2π)."""
+    from pycircstat2.distributions import _to_02pi
+
+    assert np.mod(-1e-17, 2 * np.pi) == 2 * np.pi
+    a = np.array([-1e-17, -0.0, 0.0, 2 * np.pi, 7.0, -1.0])
+    out = _to_02pi(a)
+    assert np.all((out >= 0.0) & (out < 2 * np.pi))
+    np.testing.assert_allclose(out, [0.0, 0.0, 0.0, 0.0, 7.0 - 2 * np.pi,
+                                     2 * np.pi - 1.0], atol=1e-15)
+
+
+def test_kjlss_ll_is_finite_at_a_location_a_hair_below_zero():
+    """katojones's domain is half-open (μ, λ in [0, 2π)), so a location that
+    wraps to exactly 2π made every row's log-likelihood NaN. A centred fit
+    sits at μ ≈ 0, where a start of η = −1e-17 is an ordinary rounding
+    outcome; the fit then returned its start unmoved. The tan-half wrap folds
+    the boundary, so the log-likelihood there is the one at μ = 0."""
+    rng = np.random.default_rng(3)
+    y = np.mod(rng.vonmises(0.0, 2.0, 200), 2 * np.pi)
+    X = np.ones((y.size, 4))
+    lpi = [np.array([j]) for j in range(4)]
+    rest = [-0.2, -0.1, 0.08]
+    at = {loc: kjlss.ll(y, X, np.array([loc] + rest), np.ones(y.size),
+                        lpi=lpi, deriv=0)
+          for loc in (0.0, -1e-17)}
+    assert np.all(np.isfinite(at[-1e-17]["l0"]))
+    assert float(at[-1e-17]["l"]) == pytest.approx(float(at[0.0]["l"]), abs=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # Phase 1 regression contract: l3/l4 depth (full outer Newton for the bridge)
 # ---------------------------------------------------------------------------
@@ -3145,6 +3198,96 @@ def test_circularll_deviance_saturated_reference_is_density_peak():
     assert l_peak == pytest.approx(grid_truth, abs=1e-7)
 
 
+# Per-observation shapes over each family's admissible range, in LP-named
+# coordinates: (low, high, log-spaced?) per non-location parameter.
+_PEAK_SHAPE_RANGES = {
+    "vmlss": {"kappa": (1e-4, 300.0, True)},
+    "wclss": {"rho": (1e-4, 0.999, False)},
+    "wnlss": {"rho": (1e-4, 0.999, False)},
+    "cardlss": {"rho": (1e-4, 0.4999, False)},
+    "cartlss": {"zeta": (1e-3, 50.0, True)},
+    "jplss": {"kappa": (1e-4, 50.0, True), "psi": (-5.0, 5.0, False)},
+    "vmftlss": {"kappa": (1e-4, 50.0, True), "nu": (-0.999, 0.999, False)},
+    "ssjplss": {"kappa": (1e-4, 30.0, True), "psi": (-3.0, 3.0, False),
+                "lmbd": (-0.99, 0.99, False)},
+    "ajplss": {"kappa": (1e-4, 30.0, True), "psi": (-3.0, 3.0, False),
+               "nu": (-0.9, 0.9, False)},
+    "ibslss": {"kappa": (1e-4, 300.0, True), "nu": (-0.95, 0.95, False),
+               "lmbd": (-0.95, 0.95, False)},
+    "kjlss": {"gamma": (0.01, 0.95, False), "u1": (-3.0, 3.0, False),
+              "u2": (-3.0, 3.0, False)},
+}
+
+
+def _peak_params(fam, n, seed):
+    """``n`` distinct per-observation shapes for ``fam``, location at 0."""
+    rng = np.random.default_rng(seed)
+    loc = fam.dist.params_by_role()["location"][0]
+    params = {loc: np.zeros(n)}
+    for name, (lo, hi, logspaced) in _PEAK_SHAPE_RANGES[fam.name].items():
+        u = rng.uniform(size=n)
+        params[name] = (np.exp(np.log(lo) + u * np.log(hi / lo)) if logspaced
+                        else lo + u * (hi - lo))
+    return params, loc
+
+
+@pytest.mark.parametrize(
+    "fam", [vmlss, wclss, wnlss, cardlss, cartlss, jplss, vmftlss],
+    ids=lambda f: f.name,
+)
+def test_circularll_mode_at_location_matches_the_brute_force_peak(fam):
+    """A ``mode_at_location`` family takes the log-density at its location as
+    the saturated reference, with no search over the circle. That declaration
+    is checked against the brute-force grid peak over the family's whole
+    admissible shape range."""
+    assert fam.dist.mode_at_location
+    params, loc = _peak_params(fam, 200, seed=11)
+    at_location = fam._loglik_values(np.zeros(200), params)
+    np.testing.assert_allclose(fam._grid_peak_loglik(params, loc), at_location,
+                               rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("fam", [ssjplss, ajplss, kjlss], ids=lambda f: f.name)
+def test_circularll_peak_logpdf_matches_the_brute_force_peak(fam):
+    """A skewed family's vectorised ``_peak_logpdf`` grids the θ-dependent
+    log-kernel and adds the normaliser once per shape, so it reproduces the
+    brute-force grid of the full log-density, one shape per call, to rounding."""
+    assert not fam.dist.mode_at_location
+    params, loc = _peak_params(fam, 300, seed=12)
+    np.testing.assert_allclose(fam._peak_loglik(params, loc),
+                               fam._grid_peak_loglik(params, loc),
+                               rtol=0, atol=1e-12)
+
+
+def test_ibslss_peak_is_the_closed_form_height():
+    """The inverse Batschelet log-kernel κ cos A peaks at κ wherever the warps
+    put A = 0, so the peak height is κ + log c(κ, λ) whatever the skewness ν.
+    No value on a dense grid exceeds it, and the dense grid closes on it (the
+    gap left is the grid's own spacing error at the sharpest shapes)."""
+    params, loc = _peak_params(ibslss, 200, seed=13)
+    closed = ibslss._peak_loglik(params, loc)
+    dense = np.linspace(0.0, 2.0 * np.pi, 400001, endpoint=False)
+    for i in range(0, 200, 10):
+        kw = {k: float(v[i]) for k, v in params.items()}
+        top = float(np.max(inverse_batschelet.logpdf(dense, **kw)))
+        assert top <= closed[i] + 1e-12
+        assert closed[i] - top < 1e-6
+
+
+def test_circularll_every_single_location_family_states_its_peak():
+    """Every regression-ready family with one location states how its peak is
+    reached, so none pays the brute-force grid, one call per distinct shape,
+    behind each fit's deviance residuals."""
+    import pycircstat2.distributions as dmod
+
+    fams = [getattr(dmod, nm) for nm in dmod.__all__]
+    fams = [f for f in fams if isinstance(f, dmod.CircularLL)
+            and len(f.dist.params_by_role().get("location", [])) == 1]
+    assert len(fams) == 11
+    for f in fams:
+        assert f.dist.mode_at_location or hasattr(f.dist, "_peak_logpdf"), f.name
+
+
 # ---------------------------------------------------------------------------
 # Prior-weights ("weighted likelihood") contract for the *lss general families.
 #
@@ -3274,3 +3417,38 @@ def test_circ_gam_weighted_equals_duplicated_fit():
     np.testing.assert_allclose(
         np.asarray(fW.coef), np.asarray(fD.coef), atol=1e-6
     )
+
+
+def test_bessel_moments_hold_past_scipys_ive_range():
+    """The closed-form moments built on scaled Bessel ratios go through
+    `utils._ive`, so they hold where scipy's ``ive`` is NaN (x > 2³⁰ − ½):
+    the von Mises first moment has modulus A1(κ) = 1 − 1/(2κ) + O(κ⁻²), the
+    JP cosine moment at ψ = 0 is I_2/I_0 = 1 − 2/κ + O(κ⁻²), and the projected
+    normal's resultant is 1 − 1/(2‖μ‖²) + O(‖μ‖⁻⁴)."""
+    from pycircstat2.distributions import _jp_cos_moment, vonmises
+
+    kappa = 1e10
+    m = vonmises.trig_moment(1, mu=0.3, kappa=kappa)
+    assert abs(m) == pytest.approx(1.0 - 0.5 / kappa, rel=1e-15)
+    assert np.angle(m) == pytest.approx(0.3, abs=1e-15)
+    assert _jp_cos_moment(kappa, 0.0, 2) == pytest.approx(1.0 - 2.0 / kappa,
+                                                          rel=1e-15)
+    r = projectednormal.trig_moment(1, mu1=1e5, mu2=0.0)
+    assert abs(r) == pytest.approx(1.0 - 0.5e-10, rel=1e-14)
+
+
+def test_jonespewsey_asym_fit_leaves_its_symmetric_seed():
+    """The aeJP MLE starts from the symmetric JP fit (ν = 0), and L-BFGS-B's
+    first projected step lands on the box face ν = ν_high. The objective has to
+    score that face: an inf there makes the finite-difference gradient NaN and
+    the fit stops at its seed (ψ = ν = 0, 133 nats below the truth on this
+    sample)."""
+    rng = np.random.default_rng(3)
+    truth = dict(xi=2.0, kappa=3.0, psi=0.6, nu=0.4)
+    theta = np.mod(
+        jonespewsey_asym.rvs(**truth, size=3000, random_state=rng), 2.0 * np.pi)
+    est, info = jonespewsey_asym.fit(theta, return_info=True)
+    assert info["loglik"] >= float(np.sum(jonespewsey_asym.logpdf(theta, **truth)))
+    assert est[2] == pytest.approx(truth["psi"], abs=0.1)
+    assert est[3] == pytest.approx(truth["nu"], abs=0.1)
+

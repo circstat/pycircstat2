@@ -11,11 +11,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import polars as pl
 from hea.R.rng import RMersenneTwister
+from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
 
 from .descriptive import circ_dist, circ_kappa, circ_mean_and_r
-from .distributions import CircularContinuous, CircularLL, katojones, vmlss, vonmises
+from .distributions import (
+    CircularContinuous,
+    CircularLL,
+    TanHalfLink,
+    katojones,
+    vmlss,
+    vonmises,
+)
 from .regression import (
+    _CENTER_ETA_ORIGIN,
     _SMOOTH_RE,
     _center_ref,
     _circ_sd_quad,
@@ -2431,7 +2440,7 @@ def _cmp_predict(cp: _MixComponent, newdata, type: str = "response"):
 def _cmp_sp(cp: _MixComponent):
     """The fitted smoothing parameters — an array for a single component, a
     per-factor list for a product. The shape :func:`_mix_fit_component`'s ``sp``
-    consumes: ``penalty="fixed"`` reads it from a pooled pilot fit and holds it,
+    consumes: ``penalty="fixed"`` holds the tied pilot's (:func:`_mix_tied_sp`),
     ``penalty="scheduled"`` captures it on each re-selection to hold between. A
     parametric factor has none (length 0), which fit_component passes as None."""
     if isinstance(cp, _MixProduct):
@@ -2662,11 +2671,12 @@ def _mix_moment_start(ref_cp: _MixComponent, weights, center=True):
     location intercept from its weighted circular mean, and shape parameters
     from the symmetric reduction member.
 
-    An all-zero start would instead mean concentration = 1 at direction 0 — the
-    diffuse model, pointing at the link origin. For a *concentrated* component
-    that is the worst available start, and since it is exactly the concentrated
-    components whose M-step fails, a zero retry collapses them and drives EM
-    downhill.
+    An all-zero start would instead mean the concentration at η = 0 (κ = 1 for
+    ``vmlss``) — the diffuse model — at a direction set by the link and not the
+    data: a quarter turn from the reference for a centred fit, whose location
+    link has η origin 1. For a *concentrated* component that is the worst
+    available start, and since it is exactly the concentrated components whose
+    M-step fails, a zero retry collapses them and drives EM downhill.
 
     **Frames.** The start must be expressed in the frame the retry will FIT in,
     and that frame is not the reference component's. ``ref_cp`` supplies only
@@ -2674,9 +2684,11 @@ def _mix_moment_start(ref_cp: _MixComponent, weights, center=True):
     *these* weights, and each component centres on its own weighted mean, so the
     two frames differ by however far the two components' means are apart. The
     location is therefore built in the original frame (undoing ``ref_cp``'s own
-    ``circ_center``) and rotated into the retry's frame here. The concentration
-    needs none of this: the mean resultant is rotation-invariant, so any frame
-    reads it correctly.
+    ``circ_center``), rotated into the retry's frame here, and put on the η
+    scale of the link the retry will fit with (origin 1 when centred, 0 when
+    not), whatever origin ``ref_cp`` was fitted at. The concentration needs
+    none of this: the mean resultant is rotation-invariant, so any frame reads
+    it correctly.
 
     ``center`` mirrors :func:`_mix_fit_component`'s own argument, so a caller
     that turned centring off (or pinned it to a fixed angle) is started in the
@@ -2715,6 +2727,9 @@ def _mix_moment_start(ref_cp: _MixComponent, weights, center=True):
                     j for j, pn in enumerate(fam.params) if roles[pn] == "location"
                 )
                 if links[j_loc].name == "tanhalf":
+                    links = list(links)
+                    links[j_loc] = TanHalfLink(
+                        _CENTER_ETA_ORIGIN if center is not False else 0.0)
                     yo = _to_02pi(y + float(getattr(f, "circ_center", 0.0) or 0.0))
                     ref = (
                         _center_ref(yo, w)
@@ -2743,15 +2758,90 @@ def _mix_moment_start(ref_cp: _MixComponent, weights, center=True):
 
 
 def _mix_pooled_sp(formula, data, family, **gam_kwargs):
-    """The pooled smoothing parameters for ``penalty="fixed"``: fit the
-    component spec ONCE on all the data with unit weights and read its
-    REML-selected ``sp``. That value is shared across the K components and held
-    fixed for the whole EM, so the penalty never moves — the deterministic,
-    monotone "select λ once" choice."""
+    """The REML-selected smoothing parameters of ONE component fitted to all
+    the data with unit weights: the layout and the starting point of
+    :func:`_mix_tied_sp`'s search, and its answer when K = 1."""
     cp = _mix_fit_component(
         formula, data, family, weights=np.ones(data.height), **gam_kwargs
     )
     return _cmp_sp(cp)
+
+
+#: Bounds on log sp for :func:`_mix_tied_sp`'s search. mgcv scales each
+#: penalty to its term's design, so e^-15 leaves a smooth effectively
+#: unpenalised and e^15 shrinks it to its null space.
+_MIX_TIED_LOGSP_BOUNDS = (-15.0, 15.0)
+
+
+def _mix_tied_sp(formula, data, family, K, control, grp, n_units, **gam_kwargs):
+    """The smoothing parameters ``penalty="fixed"`` holds (and
+    ``"scheduled"`` starts from): one vector, tied across the K components,
+    minimising the components' summed REML criterion at the initial partition.
+
+    The partition is ``control.init`` at K drawn from a generator seeded like
+    restart 1's, so under ``search="fixed"`` with a seed it is restart 1's
+    starting partition. Each component is scored as its M-step would fit it: a
+    weighted fit at its responsibilities with ``sp`` held, and the criterion
+    is summed over the components. The search runs on log sp by bounded
+    Brent, cyclically over the coordinates when there are several (a joint
+    spec's per-factor vectors are concatenated), starting from
+    :func:`_mix_pooled_sp`.
+
+    A single fit on all the data answers a different question, how smooth the
+    pooled response is: on two crossing curves (n = 300) its REML picks 193.5,
+    where each curve's own fit picks 0.3-0.4, and the components come out
+    near-straight (3.5 edf each). The tied optimum asks how smooth the
+    components are, under the one constraint the mode imposes: a shared
+    penalty."""
+    pooled = _mix_pooled_sp(formula, data, family, **gam_kwargs)
+    parts = pooled if isinstance(pooled, list) else [pooled]
+    sizes = [np.asarray(q).size for q in parts]
+    if K < 2 or sum(sizes) == 0:
+        return pooled
+    lo, hi = _MIX_TIED_LOGSP_BOUNDS
+    x = np.log(np.clip(np.concatenate([np.asarray(q, dtype=float).ravel()
+                                       for q in parts]),
+                       np.exp(lo), np.exp(hi)))
+
+    def unflatten(xv):
+        sp = np.exp(xv)
+        cuts = np.cumsum(sizes)[:-1]
+        out = np.split(sp, cuts)
+        return out if isinstance(pooled, list) else out[0]
+
+    rng = RMersenneTwister(int(_mix_seeds(_mix_rng(control.seed), 1)[0]))
+    feat = _mix_init_features(formula, data, family, grp, n_units)
+    g = _mix_init_gamma(control.init, feat, K, feat["x"].shape[0], rng)
+    weights = [np.maximum(g[grp, k], control.wfloor) for k in range(K)]
+
+    def score(xv):
+        sp = unflatten(xv)
+        total = 0.0
+        for wk in weights:
+            try:
+                cp = _mix_fit_component(formula, data, family, weights=wk, sp=sp,
+                                        **gam_kwargs)
+            except Exception:  # an indefinite fit at this sp: never the optimum
+                return np.inf
+            total += sum(float(f.REML_criterion) for f in cp.fits)
+        return total if np.isfinite(total) else np.inf
+
+    for _ in range(3):
+        moved = 0.0
+        for j in range(x.size):
+            def along(t, j=j):
+                xt = x.copy()
+                xt[j] = t
+                return score(xt)
+
+            r = minimize_scalar(along, bounds=(lo, hi), method="bounded",
+                                options={"xatol": 0.05})
+            if np.isfinite(r.fun):
+                moved = max(moved, abs(float(r.x) - x[j]))
+                x[j] = float(r.x)
+        if x.size == 1 or moved < 0.1:
+            break
+    return unflatten(x)
 
 
 # =========================================================================== #
@@ -2868,17 +2958,22 @@ class CircMixControl:
         so each component gets its own automatically-chosen smoothness — the
         usual GAM behaviour; the trade-off is that the moving penalty makes the
         EM non-monotone for smooth components. ``"fixed"`` selects a single
-        smoothness *once*, from a pooled single-component pilot fit on all the
-        data, and holds it for every component and iteration — an opt-in for
-        speed, a monotone EM, or robustness when ``"auto"``'s per-component
-        adaptivity lets a component over-flex and absorb a neighbouring cluster.
-        ``"scheduled"`` starts from that same pooled value and re-selects every
-        ``sp_every`` iterations *after* the first. For parametric
-        (penalty-free) components the three modes coincide.
+        smoothness *once* and holds it for every component and iteration — an
+        opt-in for speed, a monotone EM, or robustness when ``"auto"``'s
+        per-component adaptivity lets a component over-flex and absorb a
+        neighbouring cluster. That smoothness is the REML optimum with the
+        smoothing parameters tied across the components at the initial
+        partition (``init`` at ``K``; restart 1's partition under
+        ``search="fixed"`` with a ``seed``): the components' summed REML
+        criterion, each component a weighted fit at its responsibilities,
+        minimised over one shared vector. ``"scheduled"`` starts from that same
+        value and re-selects every ``sp_every`` iterations *after* the first.
+        For parametric (penalty-free) components the three modes coincide.
     sp : array-like or list, optional
         Smoothing parameters to hold fixed (an array for a single-response
         component, a per-factor list for a joint one). When supplied it
-        overrides the pilot fit under ``penalty="fixed"``.
+        replaces the tied pilot under ``penalty="fixed"`` and
+        ``"scheduled"``.
     optimizer : str or tuple, default=("efs",)
         The outer optimiser for the REML smoothing-parameter search (ignored by
         ``penalty="fixed"`` and by parametric components, which run no search).
@@ -2890,8 +2985,8 @@ class CircMixControl:
         Under ``penalty="scheduled"``, the number of EM iterations between REML
         re-selections of the smoothing parameters (held fixed in between).
     restarts : int, default=10
-        Number of random-restart EM runs; the largest-log-likelihood run is
-        kept.
+        Number of random-restart EM runs; the run with the smallest objective
+        J (the BIC at the default ``lambda_``) is kept.
     init : {"kmeans", "random"}
         Initialisation of the responsibilities. ``"kmeans"`` seeds restart 1 by
         clustering the response — :func:`circ_kmeans` on the circle / torus for
@@ -3104,8 +3199,8 @@ def _mix_em_core(
     #                                 the next REML search (hea in_out)
     # per-component smoothing parameters held between re-selections:
     #   "auto"      -> None every iter (REML re-selects each M-step)
-    #   "fixed"     -> control.sp (a pooled pilot's sp), never moves -> monotone
-    #   "scheduled" -> START at the pooled pilot's sp, then re-select every
+    #   "fixed"     -> control.sp (the tied pilot's sp), never moves -> monotone
+    #   "scheduled" -> START at the tied pilot's sp, then re-select every
     #                  sp_every iters AFTER the first
     sp_k: List[Any] = [
         control.sp if penalty in ("fixed", "scheduled") else None for _ in range(K)
@@ -3194,13 +3289,6 @@ def _mix_em_core(
                 pending.append((k, wk, fam_k, exc))
                 continue
             components[k] = cp
-            # Sanity-check the M-step against the component's own weighted
-            # moments -- a closed-form estimate the maximiser must beat. A fit
-            # that scores WORSE than that start did not maximise anything, and
-            # the engine does not always say so: warm-started below the diffuse
-            # concentration it can return the diffuse model exactly, reporting
-            # convergence and issuing no warning. Pricing the start costs one
-            # ll(deriv=0), no fit; the refit below runs only when it is beaten.
             # Two independent tells that the M-step did not maximise anything,
             # each catching failures the other misses:
             #   * the engine reports it did not converge -- a stalled fit hands
@@ -3208,11 +3296,11 @@ def _mix_em_core(
             #     iteration's warm start, pinning the component for the run;
             #   * it scores below the component's own weighted moments, a
             #     closed-form estimate any maximiser must beat. The engine does
-            #     NOT always report this one: warm-started below the diffuse
-            #     concentration it can return the diffuse model exactly, claim
-            #     convergence, and issue no warning.
-            # Pricing the moments costs one ll(deriv=0); the refit runs only on
-            # a tell, and is kept only if it scores better.
+            #     NOT always report this one: a smooth component's EFS fit,
+            #     warm-started from the previous iteration, can settle tens of
+            #     nats below its own moments and still claim convergence.
+            # Pricing the moments costs one ll(deriv=0), no fit; the refit runs
+            # only on a tell, and is kept only if it scores better.
             ms = _mix_moment_start(cp, wk, ctr_arg)
             lam_k = getattr(fam_k, "map_lambda", None)
             at_moments, at_fit = _cmp_obj_at(cp, [ms, _cmp_coef(cp)], wk, lam_k)
@@ -3354,9 +3442,16 @@ def _mix_em_once(
 
 
 def _mix_restarts(
-    formula, data, family, K, control, resp, R, grp, n_units, rng, **gam_kwargs
+    formula, data, family, K, control, resp, R, grp, n_units, rng, lam,
+    **gam_kwargs,
 ) -> Dict[str, Any]:
-    """Random-restart wrapper: keep the largest-loglik run.
+    """Random-restart wrapper: keep the run with the smallest objective J.
+
+    J (:func:`_mix_objective`, the BIC at the default ``lam``) is the comparator
+    that also chooses K. A smooth component's log-likelihood grows with the
+    wiggle it spends, so ranking restarts on the log-likelihood alone would let
+    a run win on flexibility that J then charges for. For parametric components
+    the edf is the same in every run and the two rankings coincide.
 
     Restart 1 uses ``control.init`` (kmeans by default — a strong, separated
     start); later restarts are random, for basin diversity. Each restart is
@@ -3366,6 +3461,7 @@ def _mix_restarts(
     seeds = _mix_seeds(rng, R)
     fits: List[Optional[Dict[str, Any]]] = []
     lls = np.full(R, np.nan)
+    Js = np.full(R, np.nan)
     for r in range(R):
         init_r = control.init if r == 0 else "random"
         try:
@@ -3389,12 +3485,17 @@ def _mix_restarts(
         fits.append(st)
         if st is not None:
             lls[r] = st["loglik"]
+            Js[r] = _mix_objective(st, lam)
     ok = [i for i, f in enumerate(fits) if f is not None]
     if not ok:
         raise RuntimeError(f"all {R} restarts failed for K = {K}.")
-    best = fits[max(ok, key=lambda i: lls[i])]
+    i_best = min(ok, key=lambda i: Js[i])
+    best = fits[i_best]
     best["restart_lls"] = lls
-    best["basin_hits"] = int(np.sum(np.abs(lls - best["loglik"]) < 1e-3))
+    best["restart_J"] = Js
+    # a hit is a run within 1e-3 nats of log-likelihood of the kept one, on J's
+    # -2 loglik scale
+    best["basin_hits"] = int(np.sum(np.abs(Js - Js[i_best]) < 2e-3))
     return best
 
 
@@ -3419,6 +3520,7 @@ def _mix_search_fixed(
         )
         st["R"] = 1
         st["restart_lls"] = np.array([st["loglik"]])
+        st["restart_J"] = np.array([_mix_objective(st, lam)])
         st["basin_hits"] = 1
     else:
         st = _mix_restarts(
@@ -3432,6 +3534,7 @@ def _mix_search_fixed(
             grp,
             n_units,
             rng,
+            lam,
             **gam_kwargs,
         )
         st["R"] = control.restarts
@@ -3565,8 +3668,9 @@ def _mix_eval(g_new, move, cx, J_cur, **gam_kwargs) -> Optional[Dict[str, Any]]:
             continue
     if not fits:
         return None
-    best = max(fits, key=lambda f: f["loglik"])
-    return {"move": move, "state": best, "J": _mix_objective(best, cx["lam"])}
+    scored = [(_mix_objective(f, cx["lam"]), f) for f in fits]
+    J_best, best = min(scored, key=lambda s: s[0])
+    return {"move": move, "state": best, "J": J_best}
 
 
 def _mix_move_split(state, cx, J_cur, **gam_kwargs) -> Optional[Dict[str, Any]]:
@@ -3816,7 +3920,7 @@ def _mix_search_greedy(
             )
         state, J = cand["state"], cand["J"]
     # carry the init-K restart health onto the final state (the basin signal)
-    for key in ("R", "restart_lls", "basin_hits"):
+    for key in ("R", "restart_lls", "restart_J", "basin_hits"):
         state[key] = base["state"][key]
     return {"state": state, "trace": pl.DataFrame(trace) if trace else None}
 
@@ -3948,8 +4052,9 @@ class CircMix:
         Convergence flag, iteration count, the recorded log-likelihood path of
         the selected run, and whether it ascended monotonically.
     restarts : dict
-        ``R``, the per-restart log-likelihoods ``lls`` and the ``basin_hits``
-        count (how many restarts reached the kept optimum — a health signal).
+        ``R``, the per-restart log-likelihoods ``lls`` and objectives ``J``
+        (the kept run has the smallest J), and the ``basin_hits`` count (how
+        many restarts reached the kept optimum — a health signal).
     fit_health : dict
         ``n_fit`` weighted M-step fits were run in the kept EM run, of which
         ``n_stall`` were reported by the engine as not converged. This is the
@@ -4535,10 +4640,14 @@ def circ_mix(
     per component, weighted by the responsibilities) with an E-step that records
     the observed-data mixture log-likelihood and updates the responsibilities.
     For parametric (penalty-free) components the EM is monotone. The fit is
-    repeated from ``control.restarts`` random responsibility seeds and the
-    largest-log-likelihood run is kept; ``.restarts["basin_hits"]`` reports how
-    many restarts reached it (a health signal). Under ``penalty="auto"`` a
-    moving smoothing penalty makes small dips expected, so they are not flagged.
+    repeated from ``control.restarts`` random responsibility seeds and the run
+    with the smallest objective J = −2 logLik + λ·df is kept (the comparator
+    that also chooses K, the BIC by default), so a run that buys
+    likelihood with wiggle pays for the degrees of freedom it spent; for
+    parametric components every run has the same df and this is the
+    largest-log-likelihood run. ``.restarts["basin_hits"]`` reports how many
+    restarts reached it (a health signal). Under ``penalty="auto"`` a moving
+    smoothing penalty makes small dips expected, so they are not flagged.
 
     **Model selection.** ``df = (K−1) + Σ_k edf_k`` and
     ``bic = −2 logLik + df·log(n)``. For a joint component the per-component
@@ -4628,10 +4737,10 @@ def circ_mix(
     # ---- carry the E-step rule + penalty handling on the control -------- #
     # `assign` rides the control so the EM core reads it without a new threaded
     # argument. For penalty = "fixed"/"scheduled" the M-step smoothing
-    # parameters are seeded ONCE here, from a pooled single-component pilot fit
-    # on all the data. It matters only for smooth components: a parametric
-    # formula has no penalty, so the three modes coincide and no pilot is
-    # needed. A user-supplied control.sp wins (the pilot is skipped).
+    # parameters are seeded ONCE here, tied across the components at the
+    # initial partition (_mix_tied_sp). It matters only for smooth components:
+    # a parametric formula has no penalty, so the three modes coincide and no
+    # pilot is needed. A user-supplied control.sp wins (the pilot is skipped).
     ctl = copy.copy(ctl)
     ctl.assign = assign
     if (
@@ -4640,7 +4749,8 @@ def circ_mix(
         and _mix_formula_smooth(formula)
     ):
         try:
-            ctl.sp = _mix_pooled_sp(formula, data, fam, **gam_kwargs)
+            ctl.sp = _mix_tied_sp(formula, data, fam, K, ctl, grp, n_units,
+                                  **gam_kwargs)
         except Exception:
             ctl.sp = None
         if ctl.sp is None:
@@ -4720,6 +4830,7 @@ def circ_mix(
         restarts={
             "R": best["R"],
             "lls": best["restart_lls"],
+            "J": best["restart_J"],
             "basin_hits": best["basin_hits"],
         },
         fit_health={

@@ -4,7 +4,7 @@ from typing import Union
 
 import numpy as np
 import hea.io
-from scipy.special import i0e, i1e
+from scipy.special import i0e, i1e, ive
 
 
 def data2rad(
@@ -239,6 +239,40 @@ def rotate_data(alpha: np.ndarray, angle: float, unit: str = "radian") -> np.nda
     rotated_alpha = rad2data(rotated_alpha_rad, k=n_intervals)
 
     return np.asarray(rotated_alpha)
+
+
+#: Argument above which :func:`_ive` sums Hankel's expansion instead of calling
+#: scipy's ``ive``. circlss's ``.besselIe`` switches at the same point (R's
+#: scaled ``besselI`` is exactly 0 above it), so the twins agree to the bit.
+_IVE_XMAX = 1e5
+
+
+def _ive(v, x):
+    r"""Exponentially scaled modified Bessel function ``exp(−x)·I_v(x)``, finite
+    at any finite ``x ≥ 0``.
+
+    scipy's ``ive`` (AMOS) returns NaN above x = 2³⁰ − ½. Past ``_IVE_XMAX``
+    this sums Hankel's large-argument expansion (DLMF 10.40.1),
+    ``I_v(x)·e^{−x} ≈ (2πx)^{−1/2} Σ_k (−1)^k a_k(v) / x^k`` with
+    ``a_k(v) = Π_{j≤k} (4v² − (2j − 1)²) / (k!·8^k)``, until a term falls
+    below double precision: four or five terms for v ≤ 2, about ten at v = 60.
+    """
+    v, x = np.broadcast_arrays(np.asarray(v, dtype=float),
+                               np.asarray(x, dtype=float))
+    out = np.array(ive(v, np.minimum(x, _IVE_XMAX)), dtype=float)
+    big = x > _IVE_XMAX
+    if np.any(big):
+        xb = x[big]
+        m = 4.0 * v[big] ** 2
+        term = np.ones_like(xb)
+        s = term.copy()
+        for k in range(1, 41):
+            term = -term * (m - (2 * k - 1) ** 2) / (8.0 * k * xb)
+            s = s + term
+            if np.all(np.abs(term) <= 1e-17 * np.abs(s)):
+                break
+        out[big] = s / np.sqrt(2.0 * np.pi * xb)
+    return out[()] if out.ndim == 0 else out
 
 
 def A1(kappa: np.ndarray) -> np.ndarray:

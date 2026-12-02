@@ -26,6 +26,7 @@ add a shared circular-diagnostic surface:
   linear–circular).
 """
 
+import copy
 import re
 import warnings
 from typing import List, Tuple
@@ -34,13 +35,15 @@ import numpy as np
 import polars as pl
 from hea.formula import prepare_design
 from hea.models import bam, gam, lm
-from scipy.special import i0e, ive
+from scipy.special import i0e, ive, ndtr
 from scipy.stats import chi2, norm
 
 # Circular families for circ_gam's family resolution.
 from .distributions import (
     CircularLL,
+    TanHalfLink,
     _circular_family,
+    _to_02pi,
     ajplss,
     cardlss,
     cartlss,
@@ -853,6 +856,33 @@ def _wall_loc(fam):
     return None
 
 
+#: Linear-predictor value of the circular location at the centring reference:
+#: a centred fit uses the tan-half link with this η origin (``TanHalfLink(1)``,
+#: μ = 2 arctan(η − 1)). gam.fit5 caps each Newton step at 0.1·‖β‖
+#: (gam.fit4.r:1085-1088) and calls a fit converged once it reaches ``maxit``.
+#: At origin 0 a centred intercept-only fit has ‖β‖ = |log κ|, so a start whose
+#: log κ has the wrong sign shrinks toward 0 by a factor 0.9 per step and is
+#: returned there as converged (start +0.3, optimum −0.999, returned 2e-10).
+#: An origin of 1 keeps ‖β‖ ≥ 1 near the optimum. μ, the likelihood and every
+#: Newton direction are unchanged; only the coefficient origin moves.
+_CENTER_ETA_ORIGIN = 1.0
+
+
+def _with_location_origin(fam, loc, origin):
+    """``fam`` with the tan-half location link (LP ``loc``) at η origin
+    ``origin``: ``fam`` itself when it already is, else a shallow copy. The
+    families are module singletons, and a copy keeps per-fit state such as a
+    circ_mix M-step's ``map_lambda``, which re-calling the family would reset."""
+    if float(getattr(fam.links[loc], "origin", 0.0)) == origin:
+        return fam
+    fam = copy.copy(fam)
+    links = list(fam.links)
+    links[loc] = TanHalfLink(origin)
+    fam.links = links
+    fam.link = links[0]
+    return fam
+
+
 #: Mean resultant length below which a circular mean is treated as having no
 #: direction at all. Orders of magnitude under any statistically meaningful
 #: resultant (a uniform sample of n draws sits near 1/sqrt(n)), so it fires only
@@ -864,9 +894,11 @@ def _center_ref(theta, weights=None):
     """Reference angle to rotate a circular response by before fitting: the
     (weighted) **circular mean**, unconditionally.
 
-    Rotating the mean to the link origin puts the fitted location coefficient
-    at η ≈ 0 for *every* fit, which is where the tan-half link is best
-    conditioned. Do not gate this on the response being near the wall: a gated
+    Rotating the mean to μ = 0 puts *every* fit at the tan-half link's best
+    conditioned point, the inflection of 2·arctan, as far from the wall as the
+    circle allows. (The coefficient there is ``_CENTER_ETA_ORIGIN``, not 0; the
+    rotation and the η origin are separate choices.) Do not gate this on the
+    response being near the wall: a gated
     rotation leaves a well-clear response fitting at η = tan(μ/2), which does
     not change the reachable optimum but does raise the solver's
     non-convergence rate, and it makes the frame a discontinuous function of
@@ -955,15 +987,21 @@ def _circ_prepare(formula, data, family, knots, center, weights):
         # theta ~ s(x) with jplss smooths mu and pins kappa, psi.
         formulas += ["~ 1"] * (n_lp - len(formulas))
     df = _to_polars(data)
-    # center: rotate the circular response so its mean sits at the link origin,
-    # fit there, and report response-scale directions back via
+    # center: rotate the circular response so its mean sits at μ = 0, fit
+    # there, and report response-scale directions back via
     # predict(type="response") / circ_plot. A no-op for families with no wall
     # (pnlss's derived direction, the linear l~c leg) and for a response whose
-    # mean is already at the origin (the mean is a fixed point, so ref ≈ 0).
-    # Only the response column is rotated; the cyclic-smooth covariates — and so
-    # the knots resolved below — are untouched.
+    # mean is already at μ = 0 (the mean is a fixed point, so ref ≈ 0). Only the
+    # response column is rotated; the cyclic-smooth covariates — and so the
+    # knots resolved below — are untouched. `center` also sets the location
+    # link's η origin: _CENTER_ETA_ORIGIN for a centred fit, the classical 0
+    # otherwise, so the parametrisation follows `center` alone and not whichever
+    # family object (a centred fit's own, say) was passed in.
     ref = 0.0
     loc = _wall_loc(fam)
+    if loc is not None:
+        fam = _with_location_origin(
+            fam, loc, _CENTER_ETA_ORIGIN if center is not False else 0.0)
     if loc is not None and center is not False:
         resp = formulas[0].split("~", 1)[0].strip()
         if resp in df.columns:
@@ -1013,23 +1051,34 @@ def circ_gam(formula, data, family=None, knots=None, method="REML",
       predictors are filled with ``~ 1`` (held constant), so
       ``circ_gam("theta ~ s(x)", df, family="jplss")`` smooths μ and pins
       κ, ψ. The first formula must name the response.
-    - ``center=True`` (default) rotates a circular response to the tan-half
-      link's origin before fitting. The ``tanhalf``-linked families (``vmlss``,
-      ``wclss``, the shape families) place μ in an open 2π-window whose antipode
-      θ = π is unreachable, and η = tan(μ/2) is worst conditioned the closer μ
-      sits to it. ``circ_gam`` rotates the response to a frame centred on its
-      circular mean — so the fit runs at η ≈ 0 whatever the data's direction —
-      fits there, and rotates response-scale directions back:
-      ``predict(type="response")`` and ``circ_plot`` report in the original
-      frame, while the link scale (``coef``, ``predict(type="link")``) and the
-      raw ``fitted_values`` stay in the centred fit frame. The applied rotation
-      is stored on ``.circ_center`` (0.0 when none). Pass ``center=False`` to
-      disable it, or a number to set the reference angle directly. A no-op for
-      ``pnlss`` (a derived atan2 direction, no wall) and the linear ``l~c``
-      leg; a mean that must *wind through* the wall still needs ``pnlss``.
-      The rotation applies to every ``tanhalf`` fit, so read fitted directions
-      off ``predict(type="response")`` (or ``CircMix.params()``), never off
+    - ``center=True`` (default) rotates a circular response to μ = 0 before
+      fitting. The ``tanhalf``-linked families (``vmlss``, ``wclss``, the shape
+      families) place μ in an open 2π-window whose antipode θ = π is
+      unreachable, and the tan-half link is worst conditioned the closer μ sits
+      to it. ``circ_gam`` rotates the response to a frame centred on its
+      circular mean — so the fit runs at the link's best-conditioned point
+      whatever the data's direction — fits there, and rotates response-scale
+      directions back: ``predict(type="response")`` and ``circ_plot`` report in
+      the original frame, while the link scale (``coef``,
+      ``predict(type="link")``) and the raw ``fitted_values`` stay in the
+      centred fit frame. The applied rotation is stored on ``.circ_center``
+      (0.0 when none). Pass ``center=False`` to disable it, or a number to set
+      the reference angle directly. A no-op for ``pnlss`` (a derived atan2
+      direction, no wall) and the linear ``l~c`` leg; a mean that must *wind
+      through* the wall still needs ``pnlss``. The rotation applies to every
+      ``tanhalf`` fit, so read fitted directions off
+      ``predict(type="response")`` (or ``CircMix.params()``), never off
       ``coef()``.
+
+      A centred fit also moves the location's η origin to 1: its link is
+      μ = 2·arctan(η − 1) (:class:`~pycircstat2.distributions.TanHalfLink`
+      with ``origin=1``), so the location intercept sits near 1, not 0, and a
+      ``start=`` vector's location entries are on that scale. The engine caps
+      each Newton step at a tenth of the coefficient norm; with the intercept
+      at 0, an intercept-only fit started on the wrong side of log κ = 0
+      shrinks toward 0 and stops there, reported as converged. μ and the
+      likelihood are unchanged. ``center=False`` keeps the classical
+      η = tan(μ/2).
     - ``weights=`` — per-observation prior weights (hea's ``gam(weights=)``:
       frequency/precision multipliers on each log-likelihood term). Named
       explicitly for discoverability and because a finite-mixture EM M-step
@@ -1169,15 +1218,6 @@ def _wrap(a):
     return np.angle(np.exp(1j * np.asarray(a, dtype=float)))
 
 
-def _to_02pi(a):
-    """Wrap angle(s) to pycircstat2's [0, 2π) convention. Unlike a bare
-    ``np.mod(a, 2π)``, the float boundary is folded down: ``np.mod`` returns
-    *exactly* 2π for a tiny negative input (2π − ε rounds up), and a parameter of
-    exactly 2π trips some laws' domain checks (e.g. ``katojones.logpdf`` → NaN)."""
-    m = np.mod(np.asarray(a, dtype=float), 2.0 * np.pi)
-    return np.where(m >= 2.0 * np.pi, 0.0, m)
-
-
 def _circ_sd_from_R(R):
     """Circular SD ``√(−2·log R)`` from the mean resultant length ``R`` — the
     **predictive** angular spread a circular location band shows (the spread of
@@ -1224,27 +1264,74 @@ def _circ_sd_quad(fam, resp_fit, M=512):
     return _circ_sd_from_R(R)
 
 
-def _pvonmises(theta, mu=0.0, kappa=1.0, jmax=60, tol=1e-12):
-    """von Mises CDF in the residual frame, origin at the antipode −π::
+#: Concentration at and above which :func:`_pvonmises` uses the large-κ
+#: expansion instead of the Fourier series. The series' last ratio
+#: I_60(κ)/I_0(κ) ≈ e^{−1800/κ} is 4e-15 at κ = 49.9 but 1e-8 at κ = 100.
+_PVM_SERIES_KAPPA_MAX = 50.0
+#: Terms of the large-κ expansion: at κ = 50 the 12th is 1e-18 and the 20th
+#: 4e-25 of F.
+_PVM_EXPANSION_TERMS = 20
 
-        F(d) = (d + π)/(2π) + (1/π) Σ_{j≥1} [I_j(κ)/I_0(κ)] sin(j d)/j,
-        d = wrap(θ − μ)
+
+def _pvonmises(theta, mu=0.0, kappa=1.0, jmax=60, tol=1e-12):
+    """von Mises CDF in the residual frame, origin at the antipode −π: with
+    d = wrap(θ − μ), F(d) = ∫_{−π}^{d} e^{κ(cos t − 1)} dt / (2π·I0e(κ)).
 
     The analytic probability-integral transform of the von Mises residual —
-    F(−π)=0, F(μ)=½, F(π)=1, so F(θ)~U(0,1) under the model. Bessel ratios use
-    the exponentially scaled ``ive`` so they stay finite at large κ. Vectorised
-    over θ, μ, κ; matches ``circular::pvonmises(from = μ − π)`` to machine
-    precision (the cross-language quantile-residual reference)."""
+    F(−π)=0, F(μ)=½, F(π)=1, so F(θ)~U(0,1) under the model. Vectorised over
+    θ, μ, κ. Two evaluations, switching at ``_PVM_SERIES_KAPPA_MAX``:
+
+    - κ < 50, the Fourier series
+      F(d) = (d + π)/(2π) + (1/π) Σ_{j≥1} [I_j(κ)/I_0(κ)] sin(j d)/j, summed
+      until the ratio falls below ``tol`` (at most ``jmax`` terms). It
+      matches ``circular::pvonmises(from = μ − π)`` to machine precision.
+      Its ratios decay like e^{−j²/2κ}, so it would need O(√κ) terms above.
+    - κ ≥ 50, with z = 2√κ·sin(t/2) the integral is
+      ∫ e^{−z²/2} (1 − z²/4κ)^{−1/2} dz / (2π·I0e(κ)·√κ); expanding the root
+      gives F(d) = Σ_m c_m (4κ)^{−m} G_m(Z) / Σ_m c_m (4κ)^{−m} G_m(∞), with
+      Z = 2√κ·sin(d/2), c_m = C(2m, m)/4^m and
+      G_m(Z) = ∫_{−∞}^{Z} z^{2m} e^{−z²/2} dz
+      = (2m − 1)·G_{m−1}(Z) − Z^{2m−1} e^{−Z²/2}, G_0 = √(2π)·Φ(Z). Extending
+      the lower limit to −∞ adds O(e^{−2κ}). The expansion is within 6e-16
+      of quadrature from κ = 20 to 1e12, so the switch has margin.
+    """
     d = _wrap(np.asarray(theta, dtype=float) - np.asarray(mu, dtype=float))
-    kappa = np.asarray(kappa, dtype=float)
+    d, kappa = np.broadcast_arrays(d, np.asarray(kappa, dtype=float))
+    shape = d.shape
+    d, kappa = d.ravel(), kappa.ravel()
     out = (d + np.pi) / (2.0 * np.pi)
-    i0 = ive(0, kappa)
-    for j in range(1, int(jmax) + 1):
-        rj = ive(j, kappa) / i0
-        out = out + rj * np.sin(j * d) / (j * np.pi)
-        if np.max(np.abs(rj)) < tol:
-            break
-    return np.clip(out, 0.0, 1.0)
+    small = kappa < _PVM_SERIES_KAPPA_MAX
+    if np.any(small):
+        ds, ks = d[small], kappa[small]
+        o = out[small]
+        i0 = ive(0, ks)
+        for j in range(1, int(jmax) + 1):
+            rj = ive(j, ks) / i0
+            o = o + rj * np.sin(j * ds) / (j * np.pi)
+            if np.max(np.abs(rj)) < tol:
+                break
+        out[small] = o
+    large = ~small
+    if np.any(large):
+        dl, kl = d[large], kappa[large]
+        Z = 2.0 * np.sqrt(kl) * np.sin(0.5 * dl)
+        G = np.sqrt(2.0 * np.pi) * ndtr(Z)
+        Ginf = np.full_like(G, np.sqrt(2.0 * np.pi))
+        h = Z * np.exp(-0.5 * Z * Z)            # Z^{2m−1} e^{−Z²/2}, m = 1
+        c = np.ones_like(G)
+        w = np.ones_like(G)
+        num, den = G.copy(), Ginf.copy()
+        for m in range(1, _PVM_EXPANSION_TERMS + 1):
+            G = (2 * m - 1) * G - h
+            Ginf = (2 * m - 1) * Ginf
+            h = h * Z * Z
+            c = c * (2 * m - 1) / (2 * m)
+            w = w / (4.0 * kl)
+            num = num + c * w * G
+            den = den + c * w * Ginf
+        out[large] = num / den
+    out = np.clip(out, 0.0, 1.0).reshape(shape)
+    return out[()] if out.ndim == 0 else out
 
 
 def _watson_u2(u):
