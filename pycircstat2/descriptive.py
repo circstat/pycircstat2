@@ -1402,7 +1402,13 @@ def circ_median_ci(
         )
 
     n = len(alpha)
-    alpha = np.sort(alpha)
+    if 3 <= n <= 15 and np.isfinite(median):
+        # Order Fisher's table entries from the cut opposite the median,
+        # so a cluster crossing zero stays together.
+        alpha = np.asarray(alpha)
+        alpha = alpha[np.argsort((alpha - median + np.pi) % (2 * np.pi))]
+    else:
+        alpha = np.sort(alpha)
 
     if n > 15:
         z = norm.ppf(1 - 0.5 * (1 - ci))
