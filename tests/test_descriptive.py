@@ -348,6 +348,20 @@ def test_circ_median_ci():
     np.testing.assert_approx_equal(np.rad2deg(ub.round(5)), 267.0, significant=3)
 
 
+@pytest.mark.parametrize(
+    "angles, expected, level",
+    [
+        ([-4, -2, 0, 2, 4], [356, 4], 0.937),
+        ([-9, -7, -5, -3, -1, 1, 3, 5, 7, 9], [353, 7], 0.978),
+    ],
+)
+def test_circ_median_ci_across_zero(angles, expected, level):
+    alpha = np.deg2rad(np.mod(angles, 360))
+    lb, ub, ci = circ_median_ci(alpha=alpha)
+    np.testing.assert_allclose(np.rad2deg([lb, ub]), expected)
+    assert ci == level
+
+
 def test_circ_median_ci_idx_wrap():
     # Previously, when idx_ub computed to exactly n, the wrap guard
     # `if idx_ub > n` did not trigger and `alpha[n]` raised IndexError.
