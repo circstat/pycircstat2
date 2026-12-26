@@ -214,6 +214,21 @@ def test_watson_u2_test():
     np.testing.assert_allclose(array_result.pval, result.pval, rtol=1e-6)
 
 
+def test_watson_u2_identical_samples():
+    angles = np.arange(4, dtype=float)
+    result = watson_u2_test([angles, angles])
+    assert result.U2 == 0.0
+    assert result.pval == 1.0
+
+
+def test_watson_u2_interleaved_samples():
+    angles = np.arange(4, dtype=float)
+    result = watson_u2_test([angles, angles + 0.5])
+    assert result.U2 == 1 / 32
+    # Sum of 2 (-1)^(k-1) exp(-2 pi^2 k^2 U2) for k >= 1.
+    np.testing.assert_allclose(result.pval, 0.9173320585836308, rtol=1e-12)
+
+
 def test_kuiper_two_test():
     """Two-sample Kuiper test: direction, dispersion sensitivity, rotation-invariance,
     grouped-data support, and asymptotic/randomization determinism."""

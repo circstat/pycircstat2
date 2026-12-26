@@ -5,7 +5,7 @@ from typing import Any, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
-from scipy.special import comb, i0, iv
+from scipy.special import comb, i0, iv, kolmogorov
 from scipy.stats import chi2, f, norm, rankdata, wilcoxon
 
 from .descriptive import (
@@ -1537,7 +1537,7 @@ def watson_u2_test(
         A sequence of `Circular` objects or one-dimensional array-like radian samples.
 
     n_resamples: int
-        If ``0`` (default), the p-value uses Watson's (1961) approximation. If ``>= 1``,
+        If ``0`` (default), the p-value uses Watson's asymptotic distribution. If ``>= 1``,
         it is estimated from that many label randomizations (recommended for small
         samples; Pewsey et al. 2013, §7.5.5).
 
@@ -1578,9 +1578,9 @@ def watson_u2_test(
         )
         method = "randomization"
     else:
-        # Approximated P-value from Watson (1961)
-        # https://github.com/pierremegevand/watsons_u2/blob/master/watsons_U2_approx_p.m
-        pval = float(2 * np.exp(-19.74 * U2))
+        # Watson (1962): the limiting tail is 2 sum_{k>=1} (-1)^(k-1)
+        # exp(-2 k^2 pi^2 U2), the Kolmogorov tail at pi * sqrt(U2).
+        pval = float(kolmogorov(np.pi * np.sqrt(U2)))
         method = "asymptotic"
 
     if verbose:
