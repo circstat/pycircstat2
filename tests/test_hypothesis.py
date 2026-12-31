@@ -125,6 +125,16 @@ def test_omnibus_test():
     )
 
 
+def test_omnibus_test_rotation_invariant():
+    # m is the smallest number of points on either side of a diameter, so neither m
+    # nor the p-value may depend on where the data are centred.
+    alpha = np.deg2rad([-60, -40, -30, -20, -10, 0, 5, 15, 25, 35, 50, 170])
+    for shift in np.deg2rad(np.arange(0, 360, 45)):
+        result = omnibus_test(alpha + shift)
+        assert result.m == 1
+        np.testing.assert_allclose(result.pval, 10 * 12 / 2**11)
+
+
 def test_batschelet_test():
     data_zar_ex5_ch27 = load_data("D8", source="zar")
     circ_zar_ex5_ch27 = Circular(data=data_zar_ex5_ch27["θ"].values[:], unit="degree")

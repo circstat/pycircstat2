@@ -1105,7 +1105,9 @@ def one_sample_test(
 
 def _omnibus_m(alpha: np.ndarray, scale: int) -> int:
     """Hodges-Ajne statistic m: the minimum point count on one side of a diameter."""
-    lines = np.linspace(0.0, np.pi, scale * 360, endpoint=False)
+    # θ and θ + π are the same diameter but count the points on opposite sides of it,
+    # so the sweep has to cover the full circle.
+    lines = np.linspace(0.0, 2 * np.pi, scale * 720, endpoint=False)
     n = alpha.size
     lines_rotated = angmod(lines[:, None] - alpha)
     right = n - np.logical_and(lines_rotated > 0.0, lines_rotated < np.pi).sum(axis=1)
