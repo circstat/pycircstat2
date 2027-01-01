@@ -1599,11 +1599,15 @@ def circ_dist(
     elif metric == "geodesic":
         distances = np.pi - np.abs(np.pi - np.abs(x - y))
 
-    elif metric == "angularseparation":
-        distances = 1 - np.cos(x - y)
-
-    elif metric == "chord":
-        distances = np.sqrt(2 * (1 - np.cos(x - y)))
+    elif metric in ("angularseparation", "chord"):
+        # Half angles retain small separations when cos(x - y) rounds to 1.
+        # Let sin reduce the argument. Remainder by a rounded 2*pi loses
+        # most of the phase for large unwrapped angles.
+        half_sine = np.abs(np.sin((x - y) / 2))
+        if metric == "chord":
+            distances = 2 * half_sine
+        else:
+            distances = 2 * half_sine**2
 
     else:
         raise ValueError(f"Unknown metric: {metric}")

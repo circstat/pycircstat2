@@ -423,6 +423,15 @@ def test_compute_smooth_params():
     h0 = compute_smooth_params(c_fisher_b1.r, c_fisher_b1.n)
     np.testing.assert_approx_equal(h0, 1.06, significant=2)
 
+def test_short_chords_keep_distinct_bearings():
+    angles = np.array([0., 1e-10, 4e-9, 2 * np.pi, -1e12, 1e16])
+    expected = np.hypot(np.cos(angles) - 1, np.sin(angles))
+    chord = circ_dist(angles, 0., metric="chord")
+    np.testing.assert_allclose(chord, expected, rtol=1e-13, atol=0.)
+    separation = circ_dist(angles, 0., metric="angularseparation")
+    np.testing.assert_allclose(separation, expected**2 / 2, rtol=1e-13, atol=0.)
+
+
 def test_circ_dist():
     """Test circ_dist() for correctness and periodicity."""
     x = np.array([0, np.pi/2, np.pi, -np.pi/2])
