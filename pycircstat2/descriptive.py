@@ -475,6 +475,10 @@ def circ_var(
     - Equation 26.17 of Zar (2010)
     """
 
+    return 1 - _adjusted_resultant(alpha, w, r, bin_size)
+
+
+def _adjusted_resultant(alpha, w, r, bin_size):
     # If `r` is provided, use it directly
     if r is None:
         if alpha is None:
@@ -497,9 +501,7 @@ def circ_var(
     # Correct `r` if binning is applied
     rc = r if bin_size is None or bin_size == 0 else r * (bin_size / (2 * np.sin(bin_size / 2)))
 
-    variance = 1 - rc
-
-    return variance
+    return rc
 
 
 def circ_std(
@@ -534,10 +536,10 @@ def circ_std(
     ----------
     Implementation of Equation 26.15-16/20-21 (Zar, 2010)
     """
-    var = circ_var(alpha=alpha, w=w, r=r, bin_size=bin_size)
+    rc = _adjusted_resultant(alpha, w, r, bin_size)
 
     # circular standard deviation
-    s = np.sqrt(-2 * np.log(1 - var))  # eq(26.21)
+    s = np.sqrt(-2 * np.log(rc))  # eq(26.21)
 
     return s
 
