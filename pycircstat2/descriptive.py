@@ -1937,7 +1937,7 @@ def circ_quantile(
 
     # If the median is NaN (e.g., uniform data), return NaNs
     if np.isnan(circular_median):
-        return np.full_like(probs, np.nan)
+        return np.full_like(probs, np.nan, dtype=float)
 
     # Transform data relative to circular median
     shifted_alpha = (alpha - circular_median) % (2 * np.pi)

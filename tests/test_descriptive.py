@@ -621,3 +621,10 @@ def test_circ_quantile():
     # Ensure median matches `circ_median`
     from pycircstat2.descriptive import circ_median
     assert np.isclose(quantiles[1], circ_median(angles), atol=1e-5), "Median quantile does not match circular median"
+
+
+def test_circular_undefined_preserves_missing():
+    with np.errstate(invalid="raise"):
+        result = circ_quantile(np.array([0.0, np.pi]), probs=np.array([0, 1]))
+    assert result.shape == (2,)
+    assert np.isnan(result).all()
