@@ -88,6 +88,11 @@ def test_circ_std():
     )  # 63 in the book, but we should correct the bias in r for grouped data.
 
 
+def test_circular_spread_retains_resultant_length():
+    with np.errstate(divide="raise"):
+        assert np.isclose(circ_std(r=1e-20), 9.597051824376162)
+
+
 def test_circ_median():
     # Ch26.6 P657 (Zar, 2010)
     data_zar_ex2_ch26 = load_data("D1", source="zar")
