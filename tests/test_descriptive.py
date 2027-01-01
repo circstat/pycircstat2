@@ -493,6 +493,13 @@ def test_circ_kappa_concentrated_returns_inf():
     assert np.isfinite(circ_kappa(0.99)) and circ_kappa(0.99) > 0
 
 
+def test_circular_concentration_at_last_interior_input():
+    r = np.nextafter(1.0, 0.0)
+    assert np.isfinite(circ_kappa(r))
+    assert np.isclose(circ_kappa(r), 2.0**52, rtol=1e-15)
+    assert np.isposinf(circ_kappa(1.0))
+
+
 def test_circ_mean_ci_errors():
     # Unsupported method
     with pytest.raises(ValueError, match="not supported"):
