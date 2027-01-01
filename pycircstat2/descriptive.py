@@ -1832,7 +1832,8 @@ def nonparametric_density_estimation(
     """
 
     # vectorized version of step 3
-    a = np.asarray(alpha, dtype=float)
+    # The shorter-arc comparison assumes the bearings lie in one turn.
+    a = np.asarray(alpha, dtype=float) % (2 * np.pi)
     n = len(a)
     x = np.linspace(0, 2 * np.pi, n_grid)
     d = np.abs(x[:, None] - a)

@@ -460,6 +460,17 @@ def test_circ_pairdist():
     assert np.allclose(circ_pairdist(x + 2*np.pi, y), result)
     assert np.allclose(circ_pairdist(x, y + 2*np.pi), result)
 
+def test_circular_density_same_endpoints():
+    from pycircstat2.descriptive import nonparametric_density_estimation
+
+    angles = np.array([-.45, .47, .8])
+    grid, values = nonparametric_density_estimation(angles, h=.2, n_grid=49)
+    _, wrapped = nonparametric_density_estimation(angles % (2 * np.pi), h=.2, n_grid=49)
+    np.testing.assert_allclose(grid[[0, -1]], [0., 2 * np.pi])
+    np.testing.assert_allclose(values[[0, -1]], 0., atol=1e-14)
+    np.testing.assert_allclose(values, wrapped)
+
+
 def test_circ_range():
 
     x = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.6, 36.0, 36.0, 36.0, 36.0, 36.0, 36.0, 72.0, 108.0, 108.0, 169.2, 324.0])
