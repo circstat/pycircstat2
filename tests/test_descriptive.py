@@ -143,6 +143,13 @@ def test_circ_median():
     np.testing.assert_allclose(circ_median(centers, w), centers[2], atol=1e-12)
 
 
+def test_circ_median_distinguishes_nearby_angles():
+    angles = np.array([1., 1.001, 1.005])
+    np.testing.assert_allclose(circ_median(angles), 1.001, atol=1e-12)
+    np.testing.assert_allclose(circ_median(angles[[2, 0, 1]]), 1.001, atol=1e-12)
+    np.testing.assert_allclose(circ_median(angles, np.array([0, 4, 0])), 1.001)
+
+
 def test_circ_median_HL():
     # Reference: Otieno (2002) thesis §3.4 + Appendix E.
     # HL = circular median of pairwise circular means; HL1/HL2/HL3 differ in
