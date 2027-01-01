@@ -1527,7 +1527,7 @@ def circ_kappa(r: float, n: Union[int, None] = None) -> float:
     elif r < 0.85:
         kappa = -0.4 + 1.39 * r + 0.43 / (1 - r)
     else:
-        nom = r**3 - 4 * r**2 + 3 * r
+        nom = r * (1 - r) * (3 - r)
         if nom != 0:
             kappa = 1 / nom
         else:
