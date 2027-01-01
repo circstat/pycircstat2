@@ -598,9 +598,10 @@ def circ_median(
 
     # edge cases for early exit
     # if all mass is at a single direction (r == 1), the median is that direction.
-    # Use the weighted resultant so this works for grouped data where the populated
-    # bin isn't necessarily alpha[0].
-    if np.isclose(circ_r(alpha, w), 1.0, atol=1e-12):
+    # A short arc can have a near-unit resultant without being a point.
+    # Only populated bins determine whether all directions coincide.
+    occupied = np.asarray(alpha)[np.asarray(w) > 0]
+    if occupied.size and np.all((occupied - occupied[0]) % (2 * np.pi) == 0):
         if verbose:
             print("All points coincide, returning the resultant direction as median.")
         return float(circ_mean(alpha, w))
